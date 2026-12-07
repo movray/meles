@@ -40,7 +40,7 @@ Security level.
 
 ### Changed
 
-- New `meles-clamd` image: ClamAV from the Alpine 3.24 packages on a
+- New `meles-clamd` image: ClamAV from the Alpine 3.25 packages on a
   minimal root file system, linux/amd64 and linux/arm64, installed by apk
   on the build machine without emulation. With its own `clamd.conf` and
   `freshclam.conf`, it also runs on its own (see `images/clamd/README.md`).
