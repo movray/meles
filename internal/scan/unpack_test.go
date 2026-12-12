@@ -3,6 +3,7 @@ package scan
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -206,6 +207,19 @@ func FuzzUnpack(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte("hsqs"))
+	// A small MBR disk: partition 1 at 32K (raw), partition 2 at 48K
+	// claiming an ext4 superblock; the fuzzer moves offsets and sizes.
+	mbr := make([]byte, 64<<10)
+	for i, e := range [][3]uint32{{0x83, 64, 32}, {0x83, 96, 32}} {
+		o := 446 + 16*i
+		mbr[o+4] = byte(e[0])
+		binary.LittleEndian.PutUint32(mbr[o+8:], e[1])
+		binary.LittleEndian.PutUint32(mbr[o+12:], e[2])
+	}
+	mbr[510], mbr[511] = 0x55, 0xaa
+	copy(mbr[32<<10:], testimage.EICAR())
+	binary.LittleEndian.PutUint16(mbr[48<<10+1024+56:], 0xef53)
+	f.Add(mbr)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		s := newScanner(&fake.Engine{}, nil)
 		s.Limits = extract.Limits{MaxFileSize: 1 << 20, MaxLayerSize: 64 << 20, MaxFiles: 1000}
@@ -223,7 +237,11 @@ func FuzzUnpack(f *testing.F) {
 				}
 			}
 		}()
-		err := s.unpack(context.Background(), res, jobs, "/x.sqsh", bytes.NewReader(b))
+		format := extract.DetectImage(b[:min(len(b), extract.DetectPeek)])
+		if !s.unpackable(format) {
+			format = "squashfs"
+		}
+		err := s.unpack(context.Background(), res, jobs, "/x.img", format, bytes.NewReader(b))
 		close(jobs)
 		<-done
 		if err != nil {
@@ -233,4 +251,96 @@ func FuzzUnpack(f *testing.F) {
 			t.Fatalf("spool holds %d bytes", s.Spool.Used())
 		}
 	})
+}
+
+func TestScanDiskImages(t *testing.T) {
+	eicar := testimage.EICAR()
+	files := map[string]string{"/etc/eicar.com": eicar, "/etc/hello.txt": "hello\n", "/usr/lib/big.bin": noise(3, bufferLimit+1000) + eicar}
+	ext4Img, err := testimage.Ext4(files, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fatImg, err := testimage.FAT32(map[string]string{"/EFI/BOOT/eicar.com": eicar, "/EFI/BOOT/grub.cfg": "set timeout=0\n"}, 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// p1: ext4, p2: raw bytes (as a boot loader partition), p3: a format
+	// meles recognises but does not unpack.
+	parts := []testimage.Partition{
+		{FS: "ext4", Files: files, Size: 16 << 20},
+		{Raw: "boot loader " + eicar, Size: 1 << 20},
+		{Raw: "XFSB" + strings.Repeat("\x00", 100), Size: 1 << 20},
+	}
+	gptImg, err := testimage.Disk("gpt", parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mbrImg, err := testimage.Disk("mbr", parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := func(p string, b []byte) any {
+		img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{p: string(b)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	artifact, err := testimage.BuildArtifact("application/vnd.oci.empty.v1+json", []byte(`{}`),
+		[]testimage.ArtifactLayer{{MediaType: "application/vnd.example.disk", Content: gptImg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{
+		"ext4":     layer("/vm/root.ext4", ext4Img),
+		"fat":      layer("/vm/esp.img", fatImg),
+		"gpt":      layer("/vm/disk.img", gptImg),
+		"mbr":      layer("/vm/disk.img", mbrImg),
+		"artifact": artifact,
+	})
+	// p1's files, p2 as a whole; p3 scanned as a whole, but skipped. The
+	// boot area before p1 is scanned as a whole too and counts as a file.
+	disk := func(p string) ([]string, []string) {
+		return []string{p + "!p1/etc/eicar.com present", p + "!p1/usr/lib/big.bin present", p + "!p2 present"},
+			[]string{p + "!p3 " + extract.SigFilesystemImage}
+	}
+	gptF, gptS := disk("/vm/disk.img")
+	artF, artS := disk(extract.BlobPath)
+
+	tests := []struct {
+		ref          string
+		wantFindings []string
+		wantSkipped  []string
+		wantFiles    int // with the config and the image itself
+	}{
+		{"ext4", []string{"/vm/root.ext4!/etc/eicar.com present", "/vm/root.ext4!/usr/lib/big.bin present"}, nil, 5},
+		{"fat", []string{"/vm/esp.img!/EFI/BOOT/eicar.com present"}, nil, 4},
+		{"gpt", gptF, gptS, 8},
+		{"mbr", gptF, gptS, 8},
+		{"artifact", artF, artS, 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ref, func(t *testing.T) {
+			s := newScanner(&fake.Engine{}, nil)
+			s.Limits.MaxFileSize = 64 << 20
+			dir := t.TempDir()
+			s.Spool = spool.New(dir, 256<<20)
+			rep, err := s.Scan(context.Background(), reg.Ref(tt.ref), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := findings(rep); fmt.Sprint(got) != fmt.Sprint(tt.wantFindings) {
+				t.Errorf("findings = %v, want %v", got, tt.wantFindings)
+			}
+			if got := skippedEntries(rep); fmt.Sprint(got) != fmt.Sprint(tt.wantSkipped) || rep.Complete != (len(got) == 0) {
+				t.Errorf("skipped = %v, complete = %v, want %v", got, rep.Complete, tt.wantSkipped)
+			}
+			if rep.Platforms[0].Files != tt.wantFiles {
+				t.Errorf("files = %d, want %d", rep.Platforms[0].Files, tt.wantFiles)
+			}
+			if s.Spool.Used() != 0 {
+				t.Errorf("spool still holds %d bytes", s.Spool.Used())
+			}
+		})
+	}
 }
