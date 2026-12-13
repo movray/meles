@@ -265,11 +265,17 @@ func TestScanDiskImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	// p1: ext4, p2: raw bytes (as a boot loader partition), p3: a format
-	// meles recognises but does not unpack.
+	// meles recognises but does not unpack, after a free MiB that hides
+	// EICAR at gapOff.
 	parts := []testimage.Partition{
 		{FS: "ext4", Files: files, Size: 16 << 20},
 		{Raw: "boot loader " + eicar, Size: 1 << 20},
-		{Raw: "XFSB" + strings.Repeat("\x00", 100), Size: 1 << 20},
+		{Raw: "XFSB" + strings.Repeat("\x00", 100), Size: 1 << 20, Gap: 1 << 20},
+	}
+	const gapOff = (1+16+1)<<20 + 4096
+	hide := func(b []byte) []byte {
+		copy(b[gapOff:], eicar)
+		return b
 	}
 	gptImg, err := testimage.Disk("gpt", parts)
 	if err != nil {
@@ -279,6 +285,7 @@ func TestScanDiskImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	gptImg, mbrImg = hide(gptImg), hide(mbrImg)
 	layer := func(p string, b []byte) any {
 		img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{p: string(b)}}})
 		if err != nil {
@@ -299,9 +306,11 @@ func TestScanDiskImages(t *testing.T) {
 		"artifact": artifact,
 	})
 	// p1's files, p2 as a whole; p3 scanned as a whole, but skipped. The
-	// boot area before p1 is scanned as a whole too and counts as a file.
+	// boot area before p1 and the gap before p3 are scanned too and count
+	// as files; so does the end of a GPT disk with its backup table, while
+	// the end of the MBR disk is zero and not scanned.
 	disk := func(p string) ([]string, []string) {
-		return []string{p + "!p1/etc/eicar.com present", p + "!p1/usr/lib/big.bin present", p + "!p2 present"},
+		return []string{p + "!/(gap at " + fmt.Sprint(gapOff) + ") present", p + "!p1/etc/eicar.com present", p + "!p1/usr/lib/big.bin present", p + "!p2 present"},
 			[]string{p + "!p3 " + extract.SigFilesystemImage}
 	}
 	gptF, gptS := disk("/vm/disk.img")
@@ -315,9 +324,9 @@ func TestScanDiskImages(t *testing.T) {
 	}{
 		{"ext4", []string{"/vm/root.ext4!/etc/eicar.com present", "/vm/root.ext4!/usr/lib/big.bin present"}, nil, 5},
 		{"fat", []string{"/vm/esp.img!/EFI/BOOT/eicar.com present"}, nil, 4},
-		{"gpt", gptF, gptS, 8},
-		{"mbr", gptF, gptS, 8},
-		{"artifact", artF, artS, 8},
+		{"gpt", gptF, gptS, 10},
+		{"mbr", gptF, gptS, 9},
+		{"artifact", artF, artS, 10},
 	}
 	for _, tt := range tests {
 		t.Run(tt.ref, func(t *testing.T) {
@@ -340,6 +349,57 @@ func TestScanDiskImages(t *testing.T) {
 			}
 			if s.Spool.Used() != 0 {
 				t.Errorf("spool still holds %d bytes", s.Spool.Used())
+			}
+		})
+	}
+}
+
+// TestScanDiskZeroGaps checks that free space larger than the maximum file
+// size, zero as after alignment, neither costs a scan nor makes the report
+// incomplete, while a gap that is not zero is scanned from its first to its
+// last byte that is not zero.
+func TestScanDiskZeroGaps(t *testing.T) {
+	eicar := testimage.EICAR()
+	b, err := testimage.Disk("mbr", []testimage.Partition{{Raw: "boot loader", Size: 64 << 10, Gap: 4 << 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean := append([]byte(nil), b...)
+	// In the tail after the partition, far from its start.
+	off := (1+4)<<20 + 64<<10 + 512<<10
+	copy(b[off:], eicar)
+	img := func(b []byte) any {
+		i, err := testimage.Build([]testimage.Layer{{Files: map[string]string{"/vm/disk.img": string(b)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	reg := serve(t, map[string]any{"clean": img(clean), "hidden": img(b)})
+	for _, tt := range []struct {
+		ref      string
+		findings []string
+		files    int // config, image, boot area (the MBR), p1, gap
+	}{
+		{"clean", nil, 4},
+		{"hidden", []string{fmt.Sprintf("/vm/disk.img!/(gap at %d) present", off)}, 5},
+	} {
+		t.Run(tt.ref, func(t *testing.T) {
+			s := newScanner(&fake.Engine{}, nil)
+			s.Limits.MaxFileSize = 256 << 10
+			s.Spool = spool.New(t.TempDir(), 64<<20)
+			rep, err := s.Scan(context.Background(), reg.Ref(tt.ref), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := findings(rep); fmt.Sprint(got) != fmt.Sprint(tt.findings) {
+				t.Errorf("findings = %v, want %v", got, tt.findings)
+			}
+			if got := skippedEntries(rep); len(got) != 0 || !rep.Complete {
+				t.Errorf("skipped = %v, complete = %v, want none", got, rep.Complete)
+			}
+			if rep.Platforms[0].Files != tt.files {
+				t.Errorf("files = %d, want %d", rep.Platforms[0].Files, tt.files)
 			}
 		})
 	}

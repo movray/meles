@@ -82,10 +82,16 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   unpacked** with go-diskfs (pure Go): a file in a layer or a whole layer
   (an OS image). On a disk, the filesystem of each partition is unpacked as
   `/vm/disk.img!p1/etc/shadow`; a partition without a filesystem meles reads
-  (a boot loader, swap) and the boot area before the first partition
-  (`/vm/disk.img!/(boot area)`) are scanned as a whole; a partition with a
+  (a boot loader, swap) is scanned as a whole; a partition with a
   recognised format meles does not unpack (XFS, btrfs, ...) is scanned as a
-  whole and reported as skipped. Gaps between partitions are not scanned.
+  whole and reported as skipped. The bytes outside all partitions are
+  scanned too, since no filesystem shows them but the image ships them and
+  a process can read them from the disk file: the boot area before the
+  first partition as `/vm/disk.img!/(boot area)`, each gap after it
+  (alignment, free space, the backup GPT) as
+  `/vm/disk.img!/(gap at <offset>)`, each from its first to its last byte
+  that is not zero, so that zeroed free space costs no scan and never
+  exceeds `--max-file-size`.
   go-diskfs reads ext4 with metadata checksums only (the mke2fs default
   since 2016): ext2, ext3 and older ext4 are scanned as a whole and reported
   as skipped. An image needs random access, so it

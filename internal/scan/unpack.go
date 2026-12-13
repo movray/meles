@@ -9,6 +9,7 @@ import (
 	"io"
 	iofs "io/fs"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/diskfs/go-diskfs/backend"
@@ -35,6 +36,12 @@ const innerSep = "!"
 // bootArea names the bytes of a disk before its first partition (boot
 // code, room for boot loaders), as in /vm/disk.img!/(boot area).
 const bootArea = "/(boot area)"
+
+// gapAt names bytes of a disk outside all partitions after the first one
+// (alignment, free space, the backup GPT), as in
+// /vm/disk.img!/(gap at 34603008), the offset of the first byte that is not
+// zero.
+const gapAt = "/(gap at %d)"
 
 // fsKind returns the reader for a filesystem format of
 // extract.DetectImage, or "" if it is not unpacked.
@@ -143,8 +150,9 @@ func (w *imageWalk) walk(format string) (err error) {
 // walkDisk queues the files of each partition's filesystem as pN/path.
 // The boot area and a partition without a filesystem meles reads (a boot
 // loader, swap) are scanned as a whole; one with a recognised format meles
-// does not unpack is reported as skipped. Gaps between partitions are not
-// scanned.
+// does not unpack is reported as skipped. The bytes outside all partitions
+// are scanned too: no filesystem shows them, but the image ships them, and
+// a process can read them from the disk file.
 func (w *imageWalk) walkDisk() error {
 	tbl, err := partition.Read(w.b, 512, 512)
 	if err != nil {
@@ -153,7 +161,7 @@ func (w *imageWalk) walkDisk() error {
 		}
 	}
 	size := w.f.Size()
-	first := size
+	var used [][2]int64
 	for _, pt := range tbl.GetPartitions() {
 		if pt == nil || pt.GetSize() <= 0 {
 			continue
@@ -162,7 +170,7 @@ func (w *imageWalk) walkDisk() error {
 		if start < 0 || start >= size || n > size-start {
 			return &errUnpack{fmt.Errorf("partition %d (%d+%d bytes) lies outside the disk of %d bytes", pt.GetIndex(), start, n, size)}
 		}
-		first = min(first, start)
+		used = append(used, [2]int64{start, start + n})
 		name := fmt.Sprintf("p%d", pt.GetIndex())
 		head := make([]byte, min(int64(extract.DetectPeek), n))
 		if _, err := w.f.ReadAt(head, start); err != nil {
@@ -192,10 +200,72 @@ func (w *imageWalk) walkDisk() error {
 			}
 		}
 	}
-	if first > 0 {
-		return w.queueRaw(w.outer+innerSep+bootArea, 0, first)
+	return w.queueGaps(used, size)
+}
+
+// queueGaps scans the bytes of the disk outside the partitions used (start,
+// end; they may overlap), the boot area before the first partition and the
+// gaps after it, each from its first to its last byte that is not zero, so
+// that alignment and free space cost nothing.
+func (w *imageWalk) queueGaps(used [][2]int64, size int64) error {
+	sort.Slice(used, func(i, j int) bool { return used[i][0] < used[j][0] })
+	var gaps [][2]int64
+	pos := int64(0)
+	for _, u := range used {
+		if u[0] > pos {
+			gaps = append(gaps, [2]int64{pos, u[0]})
+		}
+		pos = max(pos, u[1])
+	}
+	if pos < size {
+		gaps = append(gaps, [2]int64{pos, size})
+	}
+	for _, g := range gaps {
+		start, end, err := w.nonZero(g[0], g[1])
+		if err != nil {
+			return err
+		}
+		if start == end {
+			continue
+		}
+		name := fmt.Sprintf(gapAt, start)
+		if g[0] == 0 {
+			name = bootArea
+		}
+		if err := w.queueRaw(w.outer+innerSep+name, start, end-start); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// nonZero returns the span from the first to after the last byte that is
+// not zero in the image between start and end; start == end if all are.
+func (w *imageWalk) nonZero(start, end int64) (int64, int64, error) {
+	buf := make([]byte, min(1<<20, end-start))
+	first, last := int64(-1), int64(-1)
+	for off := start; off < end; {
+		if err := w.ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		b := buf[:min(int64(len(buf)), end-off)]
+		if _, err := w.f.ReadAt(b, off); err != nil {
+			return 0, 0, &errUnpack{fmt.Errorf("read %d+%d bytes: %w", off, len(b), err)}
+		}
+		for i, c := range b {
+			if c != 0 {
+				if first < 0 {
+					first = off + int64(i)
+				}
+				last = off + int64(i)
+			}
+		}
+		off += int64(len(b))
+	}
+	if first < 0 {
+		return end, end, nil
+	}
+	return first, last + 1, nil
 }
 
 // skipPart reports partition name as skipped and scans its raw bytes.

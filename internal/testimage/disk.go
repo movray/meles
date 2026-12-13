@@ -25,6 +25,9 @@ type Partition struct {
 	Raw   string
 	// Size in bytes, a multiple of 512.
 	Size int64
+	// Gap is the number of free bytes before the partition, a multiple of
+	// 512.
+	Gap int64
 }
 
 // Ext4 builds an ext4 filesystem image of size bytes holding files at
@@ -44,12 +47,13 @@ func FAT32(files map[string]string, size int64) ([]byte, error) {
 }
 
 // Disk builds a disk image with a GPT ("gpt") or MBR ("mbr") partition
-// table and parts, which start at 1 MiB, one after another.
+// table and parts, which start at 1 MiB, one after another with their Gap
+// before each.
 func Disk(table string, parts []Partition) ([]byte, error) {
 	const start = 1 << 20
 	size := int64(start)
 	for _, p := range parts {
-		size += p.Size
+		size += p.Gap + p.Size
 	}
 	size += 1 << 20 // room for the backup GPT
 	return withFile(size, func(b backend.Storage) error {
@@ -62,6 +66,7 @@ func Disk(table string, parts []Partition) ([]byte, error) {
 		case "gpt":
 			t := &gpt.Table{LogicalSectorSize: 512, PhysicalSectorSize: 512, ProtectiveMBR: true}
 			for i, p := range parts {
+				off += p.Gap
 				t.Partitions = append(t.Partitions, &gpt.Partition{Index: i + 1, Start: uint64(off / 512), End: uint64((off+p.Size)/512 - 1), Size: uint64(p.Size), Type: gpt.LinuxFilesystem, Name: fmt.Sprintf("p%d", i+1)})
 				off += p.Size
 			}
@@ -71,6 +76,7 @@ func Disk(table string, parts []Partition) ([]byte, error) {
 		case "mbr":
 			t := &mbr.Table{LogicalSectorSize: 512, PhysicalSectorSize: 512}
 			for i, p := range parts {
+				off += p.Gap
 				t.Partitions = append(t.Partitions, &mbr.Partition{Index: i + 1, Type: mbr.Linux, Start: uint32(off / 512), Size: uint32(p.Size / 512)})
 				off += p.Size
 			}
@@ -82,6 +88,7 @@ func Disk(table string, parts []Partition) ([]byte, error) {
 		}
 		off = start
 		for _, p := range parts {
+			off += p.Gap
 			if p.FS == "" {
 				if _, err := w.WriteAt([]byte(p.Raw), off); err != nil {
 					return err
