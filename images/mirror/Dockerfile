@@ -6,13 +6,13 @@
 #
 # The wheels are pure Python: they are installed once on the build platform
 # and copied into the image of every target platform, without emulation.
-FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/python:latest-dev@sha256:3930eb9314f1eeeeafccf2e0f1c00e18e8468f49ae2a5a597e614e85d3b8d0e4 AS build
+FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/python:latest-dev@sha256:ec8925e35dce332d14256af2d50fc3738b53e51d067145f63551fecffcf3c179 AS build
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --require-hashes --no-deps --only-binary :all: \
       --target /tmp/app/lib -r /tmp/requirements.txt \
  && rm -rf /tmp/app/lib/bin
 
-FROM cgr.dev/chainguard/python:latest@sha256:79e8f773b2fee7ff2dce522df8de46877411cf588a6d3b8180d0f925fec90d0a
+FROM cgr.dev/chainguard/python:latest@sha256:e236d0b4397bb55a0daa127df8734bba2a13c38305a71d1ffce4a3d0ba31b5fe
 COPY --from=build /tmp/app/lib /app/lib
 COPY update.py /app/update.py
 ENV PYTHONPATH=/app/lib PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
