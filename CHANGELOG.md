@@ -3,6 +3,72 @@
 Notable changes and upgrade notes. The full list of commits is in each
 [GitHub release](https://github.com/movray/meles/releases).
 
+## v0.9.0
+
+EROFS images and initramfs archives are unpacked, squashfs images with
+lz4 compression are read, and an image inside an unpacked image is
+unpacked too, such as the root filesystem image in an initramfs.
+
+### Upgrade
+
+- Nothing to apply: no CRD or chart value changed.
+- **Results change**, also for images scanned before:
+  - Images that carry an EROFS image, a squashfs image with lz4
+    compression, or an image inside an unpacked image were `Incomplete`
+    in v0.8.0. They now get a verdict on the files inside: `Clean`, or
+    `Infected` if a file inside matches a signature. With the scan gate in
+    `enforce` mode, pods that were held only because of such an image are
+    released once their image is rescanned with v0.9.0.
+  - Images that carry an initramfs (`/boot/initrd.img`, the initrd layer
+    of an OS image) could be `Clean` in v0.8.0 although clamd had not
+    looked into the compressed main archive after an early cpio with CPU
+    microcode. Their files are now scanned one by one, so such an image
+    can turn `Infected`. An initramfs meles cannot read through (lz4 or
+    lzma compression, data after a compressed archive, a cut-off archive)
+    is reported as skipped, so such an image turns `Incomplete`.
+  - Initramfs archives and EROFS images use the spool volume
+    (`scan.spool.*`), like the other unpacked images.
+  - Ignore rules on the `sha256` of an EROFS or lz4 squashfs image, added
+    for v0.7.0 or v0.8.0, are no longer needed once it is unpacked; they
+    do not cover a finding inside it, which carries the `sha256` of the
+    file inside. Remove them.
+
+### Added
+
+- initramfs archives are unpacked: all cpio archives in the newc format,
+  each possibly compressed with gzip, xz, zstd or bzip2, also the
+  compressed main archive after an early cpio, which clamd does not look
+  into. Their files are reported as `/boot/initrd.img!/usr/bin/sh`.
+  `--max-layer-size` also bounds the bytes decompressed (#50, by Fabian
+  Ruff).
+- EROFS images are unpacked with go-diskfs, uncompressed or compressed
+  with lz4 or MicroLZMA (#52, by Fabian Ruff).
+- An image inside an unpacked image is unpacked too, as
+  `/boot/initrd.img!/root.img!/etc/shadow`. `--max-files` and
+  `--max-layer-size` count over the image in the layer and the images in
+  it together. An image a third level down is scanned as a whole and
+  reported as skipped (#53, by Fabian Ruff).
+
+### Fixed
+
+- squashfs images with lz4 compression are read: go-diskfs now reads the
+  LZ4 blocks that mksquashfs writes instead of LZ4 frames (#55).
+
+### Known limitations
+
+- EROFS compressed with zstd or deflate, or with partial compressed
+  references (`mkfs.erofs -Ededupe`), is scanned as a whole and reported
+  as skipped.
+- An initramfs compressed with lz4 or lzma is scanned as a whole and
+  reported as skipped.
+
+### Dependencies
+
+- go-diskfs at an untagged commit of its main branch (moves to the next
+  tag), pierrec/lz4 4.1.35 (4.1.26 was retracted), klauspost/compress
+  1.21.0, Kubernetes client libraries 0.37.4; chainguard/python and idna
+  3.22 in the mirror image; GitHub Actions.
+
 ## v0.8.0
 
 ext4 and FAT images and disks with a GPT or MBR partition table inside an
