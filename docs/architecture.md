@@ -118,8 +118,7 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   the layer, counted over the images in it too. An image that does not fit
   into the spool is reported as skipped (`meles.Limits.MaxSpoolSize`, not
   cached, so it is unpacked once there is room). One that cannot be read
-  (broken; squashfs with lz4, as go-diskfs reads LZ4 frames instead of the
-  LZ4 blocks of mksquashfs; ext4 without metadata checksums) is scanned as
+  (broken; ext4 without metadata checksums) is scanned as
   a whole and reported as skipped. Errors and
   panics of the library are caught: they mark the image, never end the scan
   or count as clean. Spool files are removed when the image is done (on
