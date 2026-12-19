@@ -79,7 +79,14 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   hash signature, which only matches a file clamd extracted. A wrapper whose
   dictionary or window is over 64 MiB is not looked into. Unpacking a
   format needs a stable, maintained Go library; formats without one are
-  only recognised.
+  only recognised. The exception are simple formats that can be read as a
+  stream from start to end, such as cpio (newc): where the libraries do not
+  fit (they read only a single archive, pull in a large project or need
+  random access), meles reads such a format with a small reader of its own.
+  It parses only the header fields it needs, fails closed (what it cannot
+  read makes the file skipped, never clean), stays within the limits
+  below and has a fuzz target (`make fuzz`). Compression inside such a
+  format is still decompressed by existing libraries.
 - **squashfs, EROFS, ext4 and FAT images and partitioned disks (GPT, MBR)
   are unpacked** with go-diskfs (pure Go): a file in a layer or a whole
   layer (an OS image). go-diskfs reads EROFS compressed or not (lz4,
