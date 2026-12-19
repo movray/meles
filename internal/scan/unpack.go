@@ -72,7 +72,9 @@ func isCompressed(format string) bool { return format == "zstd" || format == "lz
 // isStream reports whether format is unpacked as a stream without the
 // spool: a compression of extract.Compression or an archive of
 // extract.Archive.
-func isStream(format string) bool { return isCompressed(format) || format == "ar" || format == "deb" }
+func isStream(format string) bool {
+	return isCompressed(format) || format == "ar" || format == "deb" || format == "rpm"
+}
 
 // streamSkipped is the entry for the file at p of a stream format that
 // was not unpacked, or not completely, for reason.
@@ -206,6 +208,8 @@ func (w *imageWalk) walkStream(format string, r io.Reader) (err error) {
 	switch format {
 	case "ar", "deb":
 		return w.walkAr(format == "deb", r)
+	case "rpm":
+		return w.walkRpm(r)
 	}
 	name, dr := extract.Decompress(bufio.NewReader(r))
 	if dr == nil || name != format {
@@ -290,6 +294,30 @@ func (w *imageWalk) walkTar(prefix string, br *bufio.Reader) error {
 		return w.contentErr(err, queued)
 	}
 	w.addSkipped(prefix, meta.Skipped)
+	return nil
+}
+
+// walkRpm queues the regular files of the payload of an RPM package
+// (extract.WalkRpm) as p!/path.
+func (w *imageWalk) walkRpm(r io.Reader) error {
+	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	// --max-layer-size also bounds what is decompressed and not scanned.
+	err := extract.WalkRpm(r, w.s.Limits.MaxLayerSize, func(e extract.CpioEntry) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		if e.Regular {
+			queued = w.queueFile(inner, w.outer+innerSep, e.Name, e.Size, e.Content)
+		}
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
 	return nil
 }
 

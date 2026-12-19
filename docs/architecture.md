@@ -173,6 +173,13 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   files scanned as `/pkgs/tool.deb!/data.tar.xz!/usr/bin/tool`. An
   archive it cannot read through, or any with unpacking turned off, is
   reported as skipped (`meles.Unsupported.Archive`).
+- **RPM packages are unpacked** the same way: clamd does not open them.
+  meles skips the lead and both headers by their length fields, without
+  reading their tags, and walks the payload, a cpio archive compressed
+  with gzip, xz, zstd, bzip2, lzma or not at all, with the cpio reader of
+  the initramfs: `/pkgs/tool.rpm!/usr/bin/tool`. A payload in another
+  format (packages with files of 4 GiB and more use a stripped cpio
+  format) is reported as skipped.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above

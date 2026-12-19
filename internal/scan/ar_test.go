@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -114,4 +115,48 @@ func gzipOf(t *testing.T, b []byte) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+// rpmOf is an RPM package with payload: the lead, a signature header of 5
+// bytes of data padded to 8, and a main header.
+func rpmOf(payload []byte) string {
+	hdr := func(entries, size uint32) string {
+		b := []byte("\x8e\xad\xe8\x01\x00\x00\x00\x00")
+		b = binary.BigEndian.AppendUint32(b, entries)
+		b = binary.BigEndian.AppendUint32(b, size)
+		return string(append(b, make([]byte, int(entries)*16+int(size))...))
+	}
+	lead := "\xed\xab\xee\xdb\x03\x00" + string(make([]byte, 90))
+	return lead + hdr(1, 5) + "\x00\x00\x00" + hdr(2, 10) + string(payload)
+}
+
+// clamd does not open RPM packages: meles reads the files of the payload.
+func TestScanRpm(t *testing.T) {
+	eicar := testimage.EICAR()
+	payload := testimage.Cpio(map[string]string{"/usr/bin/eicar.com": eicar, "/etc/tool.conf": "x = 1\n"})
+	rpm := rpmOf(xzCompress(t, payload))
+	if strings.Contains(rpm, eicar) {
+		t.Fatal("EICAR is readable in the package: the test would not show what clamd misses")
+	}
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/pkgs/tool.rpm":   rpm,
+		"/pkgs/broken.rpm": rpmOf([]byte("not a payload")),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := newScanner(&fake.Engine{}, NewCache(10))
+	s.Limits.MaxFileSize = 16 << 20
+	s.Spool = spool.New(t.TempDir(), 64<<20)
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(findings(rep)), "[/pkgs/tool.rpm!/usr/bin/eicar.com present]"; got != want {
+		t.Errorf("findings = %v, want %v", got, want)
+	}
+	if got, want := fmt.Sprint(skippedEntries(rep)), "[/pkgs/broken.rpm "+extract.SigArchive+"]"; got != want {
+		t.Errorf("skipped = %v, want %v", got, want)
+	}
 }

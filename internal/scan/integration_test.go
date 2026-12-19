@@ -504,3 +504,24 @@ func TestRealClamdAr(t *testing.T) {
 		t.Errorf("findings = %v, skipped = %+v; want %s", got, rep.Skipped(), want)
 	}
 }
+
+// TestRealClamdRpm scans EICAR in the payload of an RPM package, which
+// clamd does not open.
+func TestRealClamdRpm(t *testing.T) {
+	c := realClamd(t)
+	payload := testimage.Cpio(map[string]string{"/usr/bin/eicar.com": testimage.EICAR(), "/etc/padding": strings.Repeat("meles ", 10000)})
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{"/pkgs/tool.rpm": rpmOf(xzCompress(t, payload))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/pkgs/tool.rpm!/usr/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
+	}
+}

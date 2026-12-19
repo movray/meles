@@ -207,3 +207,24 @@ func FuzzWalkAr(f *testing.F) {
 		}
 	})
 }
+
+// FuzzWalkRpm feeds arbitrary bytes to WalkRpm. Whatever the input, it
+// must not panic or pass more content than an entry's size.
+func FuzzWalkRpm(f *testing.F) {
+	payload := testimage.Cpio(map[string]string{"/usr/bin/tool": "binary"})
+	f.Add(rpmOf(payload))
+	f.Add(rpmOf(gz(f, payload)))
+	f.Add(rpmOf(nil))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		err := WalkRpm(bytes.NewReader(data), 1<<22, func(e CpioEntry) error {
+			n, err := io.Copy(io.Discard, e.Content)
+			if n > e.Size {
+				t.Fatalf("%s: %d bytes of content, size %d", e.Name, n, e.Size)
+			}
+			return err
+		})
+		if err == nil && !bytes.HasPrefix(data, []byte(rpmMagic)) {
+			t.Fatalf("no error for input without the RPM magic")
+		}
+	})
+}

@@ -33,8 +33,12 @@ type ArEntry struct {
 
 // Archive returns the name of an archive format of a file that starts
 // with head if clamd does not open it, else "": "deb" for a Debian package,
-// "ar" for any other ar archive, such as a static library.
+// "ar" for any other ar archive, such as a static library, "rpm" for an
+// RPM package.
 func Archive(head []byte) string {
+	if at(head, 0, rpmMagic) {
+		return "rpm"
+	}
 	if !bytes.HasPrefix(head, []byte(arMagic)) {
 		return ""
 	}
