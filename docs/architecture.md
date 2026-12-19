@@ -799,6 +799,25 @@ Not built yet, but intended, in no fixed order.
 - No replacement for supply-chain protection (signatures, SBOMs) or runtime
   detection.
 - No antivirus engine of its own.
+- **No scanning of node filesystems.** To read a node's filesystem, a
+  scanner has to run as a privileged pod on every node with the host's root
+  mounted. From there it can read every pod's secrets, the kubelet's
+  credentials and, on control-plane nodes, the etcd data, and it would parse
+  untrusted files with all of these rights. meles does the opposite: the
+  parser (clamd) runs in a pod without any permissions.
+
+  Many clusters have little use for such a scan anyway. Node operating
+  systems such as Talos Linux, Flatcar Container Linux or Bottlerocket boot
+  from an immutable, read-only image, and their workloads come from
+  container images, which is what meles checks. Where a policy still asks
+  for antivirus on the hosts themselves, that belongs to the infrastructure
+  that builds and manages the nodes, for example a node image or a
+  Terraform or Ansible setup that installs and runs a scanner on the host.
+  A cluster workload is the wrong place for it. Malware that arrives in a
+  running container is the job of runtime detection.
+
+  meles checks what is meant to run before it starts, and with the scan
+  gate exactly that digest runs.
 - meles never deletes or changes files or image contents. By default it only
   reports; with the scan gate on, it holds new pods until their image is
   scanned.
