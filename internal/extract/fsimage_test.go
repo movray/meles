@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 // header returns DetectPeek zero bytes with the given bytes put at their
@@ -61,6 +63,35 @@ func xzc(t *testing.T, b []byte) []byte {
 	return buf.Bytes()
 }
 
+// lz4c compresses b in the lz4 frame format, or in the legacy format of
+// the kernel (lz4 -l).
+func lz4c(t testing.TB, b []byte, legacy bool) []byte {
+	var buf bytes.Buffer
+	w := lz4.NewWriter(&buf)
+	if err := w.Apply(lz4.LegacyOption(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	w.Write(b)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// lzmac compresses b in the .lzma format (LZMA alone), as xz --format=lzma.
+func lzmac(t testing.TB, b []byte) []byte {
+	var buf bytes.Buffer
+	w, err := lzma.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(b)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func zst(t *testing.T, b []byte) []byte {
 	e, err := zstd.NewWriter(nil)
 	if err != nil {
@@ -109,6 +140,9 @@ func TestDetectImage(t *testing.T) {
 		{"ext4 in gzip", gz(t, ext4), "ext4 in gzip"},
 		{"ext4 in xz", xzc(t, ext4), "ext4 in xz"},
 		{"ext4 in zstd", zst(t, ext4), "ext4 in zstd"},
+		{"ext4 in lz4", lz4c(t, ext4, false), "ext4 in lz4"},
+		{"ext4 in legacy lz4", lz4c(t, ext4, true), "ext4 in lz4"},
+		{"ext4 in lzma", lzmac(t, ext4), "ext4 in lzma"},
 
 		// clamd reads ISO 9660 itself, also with a partition table.
 		{"ISO", header(map[int]string{32769: "CD001"}), ""},
@@ -136,6 +170,41 @@ func TestDetectImage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := DetectImage(tt.head); got != tt.want {
 				t.Errorf("DetectImage = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The header of an .lzma file has no magic number: it is checked field by
+// field, so that other data rarely passes.
+func TestIsLzma(t *testing.T) {
+	hdr := func(props byte, dict uint32, size uint64, first byte) []byte {
+		b := []byte{props}
+		b = binary.LittleEndian.AppendUint32(b, dict)
+		b = binary.LittleEndian.AppendUint64(b, size)
+		return append(b, first, 0x42)
+	}
+	tests := []struct {
+		name string
+		head []byte
+		want bool
+	}{
+		{"xz-utils default", hdr(0x5d, 8<<20, ^uint64(0), 0), true},
+		{"kernel, size known", hdr(0x5d, 1<<20, 123456, 0), true},
+		{"dictionary 3 x 2^n", hdr(0x5d, 3<<20, ^uint64(0), 0), true},
+		{"Go writer", lzmac(t, []byte("hello")), true},
+		{"properties out of range", hdr(225, 8<<20, ^uint64(0), 0), false},
+		{"lc+lp over 4", hdr(4+9*1, 8<<20, ^uint64(0), 0), false},
+		{"small dictionary", hdr(0x5d, 1024, ^uint64(0), 0), false},
+		{"odd dictionary", hdr(0x5d, 5<<20, ^uint64(0), 0), false},
+		{"size over 2^48", hdr(0x5d, 8<<20, 1<<50, 0), false},
+		{"range coder byte not zero", hdr(0x5d, 8<<20, ^uint64(0), 1), false},
+		{"short", hdr(0x5d, 8<<20, ^uint64(0), 0)[:13], false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isLzma(tt.head); got != tt.want {
+				t.Errorf("isLzma = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -171,6 +240,9 @@ func FuzzDetectImage(f *testing.F) {
 		{0xfd, '7', 'z', 'X', 'Z', 0x00, 0, 0},
 		{0x28, 0xb5, 0x2f, 0xfd, 0, 0},
 		[]byte("BZh91AY&SY"),
+		{0x04, 0x22, 0x4d, 0x18, 0x64, 0x40, 0xa7},
+		{0x02, 0x21, 0x4c, 0x18, 0, 0, 0, 0},
+		{0x5d, 0, 0, 0x80, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0},
 	} {
 		f.Add(h)
 	}

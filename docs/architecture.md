@@ -67,7 +67,8 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   XFS, btrfs, ReiserFS, NTFS, FAT, qcow2, VMDK, VHD, VHDX, VDI, Android
   sparse images, disks with a GPT or MBR partition table and cpio archives
   in the newc format (initramfs), also inside
-  gzip, xz, zstd or bzip2 (the first 72 KiB are decompressed to look). clamd
+  gzip, xz, zstd, bzip2, lz4 or lzma (the first 72 KiB are decompressed to
+  look). clamd
   reads none of them (of an initramfs, only the first cpio archive): it
   would scan such a file as one opaque blob, and a
   disk with malware in it would pass as clean. meles still sends the raw
@@ -133,15 +134,17 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
 - **initramfs (cpio) archives are unpacked**, such as `/boot/initrd.img`
   in a layer or the initrd layer of an OS image. An initramfs is a sequence
   of cpio archives in the newc format, each possibly compressed with gzip,
-  xz, zstd or bzip2, with zero padding between them: dracut and
+  xz, zstd, bzip2, lz4 (also the kernel's legacy format) or lzma, with zero
+  padding between them: dracut and
   mkinitramfs put an early cpio with CPU microcode before the compressed
   main archive. clamd does not look into a compressed archive that follows
   another (checked with ClamAV 1.4.7), so the files of the main archive
   would pass as clean. meles walks all of them and scans each file as
   `/boot/initrd.img!/usr/bin/sh`, through the spool and with the limits of
   the images above; `--max-layer-size` also bounds the bytes decompressed,
-  with directory bodies and padding that hold no file. One it cannot read through (lz4 or lzma compression,
-  data after a compressed archive, data that is no archive, an archive
+  with directory bodies and padding that hold no file. An .lzma segment
+  has no magic number; meles checks its header field by field. One it
+  cannot read through (data after a compressed archive, data that is no archive, an archive
   that is cut off) is scanned as a whole and reported as skipped.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,

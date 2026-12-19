@@ -169,6 +169,8 @@ func FuzzWalkCpio(f *testing.F) {
 	f.Add(append(bytes.Clone(early), make([]byte, 512)...))
 	f.Add(append(bytes.Clone(early), main...))
 	f.Add(append(bytes.Clone(early), gz(f, main)...))
+	f.Add(append(bytes.Clone(early), lz4c(f, main, true)...))
+	f.Add(append(bytes.Clone(early), lzmac(f, main)...))
 	f.Add(append(bytes.Clone(main), "after the end of the archive"...))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		err := WalkCpio(bytes.NewReader(data), 1<<22, func(e CpioEntry) error {

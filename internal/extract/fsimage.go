@@ -9,7 +9,9 @@ import (
 	"io"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 // SigFilesystemImage marks a file or layer that is a filesystem or disk
@@ -31,7 +33,8 @@ const maxWrapperWindow = 64 << 20
 // the image as one opaque file. It reads a cpio archive, but not the
 // archives that follow it in an initramfs. ISO 9660 images, which clamd does read,
 // are not reported, also with a partition table (isohybrid). An image in a
-// gzip, xz, zstd or bzip2 wrapper is found by decompressing its start.
+// gzip, xz, zstd, bzip2, lz4 or lzma wrapper is found by decompressing its
+// start.
 func DetectImage(head []byte) string {
 	if f := detectRaw(head); f != "" {
 		return f
@@ -75,8 +78,42 @@ func decompress(head []byte, br io.Reader) (string, io.Reader) {
 		}
 	case len(head) > 4 && bytes.HasPrefix(head, []byte("BZh")) && head[3] >= '1' && head[3] <= '9':
 		return "bzip2", bzip2.NewReader(br)
+	case bytes.HasPrefix(head, []byte{0x04, 0x22, 0x4d, 0x18}), bytes.HasPrefix(head, []byte{0x02, 0x21, 0x4c, 0x18}):
+		// The frame format, and the legacy format of the kernel (lz4 -l).
+		// Blocks are at most 8 MiB.
+		return "lz4", lz4.NewReader(br)
+	case isLzma(head):
+		if lr, err := (lzma.ReaderConfig{DictCap: maxWrapperWindow}).NewReader(br); err == nil {
+			return "lzma", lr
+		}
 	}
 	return "", nil
+}
+
+// isLzma reports whether head starts like an .lzma file (LZMA alone): it
+// has no magic number, so its 13-byte header is checked field by field as
+// xz-utils and the kernel write it: properties lc+lp*9+pb*45 with lc+lp at
+// most 4, a dictionary size of 2^n or 2^n+2^(n-1) from 4 KiB, an
+// uncompressed size that is unknown (all ones) or below 2^48, and the
+// first byte of the range coder, which is always zero.
+func isLzma(head []byte) bool {
+	if len(head) < 14 || head[0] >= 9*5*5 || head[13] != 0 {
+		return false
+	}
+	props := head[0]
+	lc, lp := props%9, (props/9)%5
+	if lc+lp > 4 {
+		return false
+	}
+	dict := binary.LittleEndian.Uint32(head[1:])
+	if dict < 4096 {
+		return false
+	}
+	if p := dict & -dict; dict != p && dict != p*3 {
+		return false
+	}
+	size := binary.LittleEndian.Uint64(head[5:])
+	return size == ^uint64(0) || size < 1<<48
 }
 
 // closingReader releases a zstd decoder once it returned an error or EOF.

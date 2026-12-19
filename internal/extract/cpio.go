@@ -41,8 +41,8 @@ func (e callbackError) Error() string { return e.err.Error() }
 func (e callbackError) Unwrap() error { return e.err }
 
 // WalkCpio reads r, an initramfs as the kernel unpacks it: cpio archives
-// in the newc format, each possibly compressed with gzip, xz, zstd or
-// bzip2, with zero padding between them, as in an early cpio with CPU
+// in the newc format, each possibly compressed with gzip, xz, zstd, bzip2,
+// lz4 or lzma, with zero padding between them, as in an early cpio with CPU
 // microcode followed by the compressed main archive. It calls fn for every
 // entry. A compressed segment is read to the end of r. Anything else is
 // an error: data that is no such archive, data after a compressed segment,
@@ -76,7 +76,9 @@ func walkCpioSegments(br *bufio.Reader, pos func() int64, max int64, compressed 
 			return err
 		}
 		start := pos()
-		head, _ := br.Peek(6)
+		// Enough for the cpio magic and the header of an .lzma segment,
+		// which has no magic number (isLzma).
+		head, _ := br.Peek(16)
 		if isCpio(head) {
 			if err := walkCpioArchive(br, fn); err != nil {
 				return fmt.Errorf("cpio archive at offset %d: %w", start, err)
