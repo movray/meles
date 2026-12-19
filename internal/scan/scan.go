@@ -136,9 +136,10 @@ type scanJob struct {
 	// image is the format if the file is a filesystem or disk image
 	// (extract.DetectImage).
 	image string
-	// compressed is the compression if the file is compressed in a format
-	// clamd does not read and meles did not unpack it (extract.Compression).
-	compressed string
+	// notUnpacked is the format if the file is compressed or an archive in
+	// a format clamd does not read and meles did not unpack it
+	// (extract.Compression, extract.Archive).
+	notUnpacked string
 	// outer is the image the file was unpacked from, if any.
 	outer string
 }
@@ -426,7 +427,7 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		}
 		return fmt.Errorf("scan %s: %w", j.path, err)
 	}
-	if sig == "" && j.image == "" && j.compressed == "" {
+	if sig == "" && j.image == "" && j.notUnpacked == "" {
 		return nil
 	}
 	h, err := sum()
@@ -445,10 +446,9 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		// uncompressed, but not the files in it one by one.
 		j.res.images = append(j.res.images, extract.ImageSkipped(j.path, j.image, size(), h))
 	}
-	if j.compressed != "" {
-		j.res.images = append(j.res.images, extract.Skipped{Path: j.path, Size: size(),
-			Reason:    fmt.Sprintf("%s-compressed, not unpacked (more than %d levels deep, or unpacking turned off): its content was not scanned", j.compressed, maxUnpackDepth),
-			Signature: extract.SigCompression, SHA256: h})
+	if j.notUnpacked != "" {
+		j.res.images = append(j.res.images, streamSkipped(j.path, j.notUnpacked, size(), h,
+			fmt.Sprintf("not unpacked (more than %d levels deep, or unpacking turned off)", maxUnpackDepth)))
 	}
 	if sig == "" {
 		return nil
@@ -656,8 +656,9 @@ func (s *Scanner) queueFiles(ctx context.Context, res *layerResult, jobs chan<- 
 }
 
 // classify looks at head, the start of the file of job, and returns the
-// format to unpack it as: an image (extract.DetectImage) or a compression
-// clamd does not read (extract.Compression), if the Scanner unpacks it and
+// format to unpack it as: an image (extract.DetectImage), a compression
+// (extract.Compression) or an archive (extract.Archive) clamd does not
+// read, if the Scanner unpacks it and
 // nest allows it. Otherwise it returns "" and marks job, so that the file
 // is reported as skipped once scanned as a whole.
 func (s *Scanner) classify(job *scanJob, head []byte, nest bool) string {
@@ -667,11 +668,15 @@ func (s *Scanner) classify(job *scanJob, head []byte, nest bool) string {
 		}
 		return ""
 	}
-	if c := extract.Compression(head); c != "" {
+	c := extract.Compression(head)
+	if c == "" {
+		c = extract.Archive(head)
+	}
+	if c != "" {
 		if nest && s.Spool != nil {
 			return c
 		}
-		job.compressed = c
+		job.notUnpacked = c
 	}
 	return ""
 }

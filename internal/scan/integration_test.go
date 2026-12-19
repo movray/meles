@@ -474,3 +474,33 @@ func TestRealClamdCompressed(t *testing.T) {
 		})
 	}
 }
+
+// TestRealClamdAr scans EICAR in the data archive of a Debian package and
+// in a member of a static library: clamd opens neither.
+func TestRealClamdAr(t *testing.T) {
+	c := realClamd(t)
+	eicar := testimage.EICAR()
+	data := tarOf(t, "./usr/bin/eicar.com", eicar, "./etc/padding", strings.Repeat("meles ", 10000))
+	deb := arOf("debian-binary", "2.0\n", "control.tar.gz", string(gzipOf(t, tarOf(t, "./control", "Package: tool\n"))), "data.tar.xz", string(xzCompress(t, data)))
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/pkgs/tool.deb":     deb,
+		"/usr/lib/libtool.a": arOf("tool.o/", strings.Repeat("o", 1001), "eicar.o/", eicar),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range rep.Findings() {
+		got = append(got, f.Path)
+	}
+	sort.Strings(got)
+	if want := "/pkgs/tool.deb!/data.tar.xz!/usr/bin/eicar.com /usr/lib/libtool.a!/eicar.o"; strings.Join(got, " ") != want || !rep.Complete {
+		t.Errorf("findings = %v, skipped = %+v; want %s", got, rep.Skipped(), want)
+	}
+}

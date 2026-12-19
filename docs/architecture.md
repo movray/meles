@@ -162,6 +162,17 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   (`meles.Unsupported.Compression`); what was scanned before stays in the
   report. An image in such a wrapper (`ext4 in zstd`) is unpacked as an
   image.
+- **ar archives and Debian packages are unpacked**: static libraries
+  (`.a`) and `.deb` files. clamd opens neither (checked with ClamAV 1.4.7
+  and 1.5.5): it sees the raw bytes of a static library, but not its
+  objects as files, and nothing of a package, whose data archive is
+  compressed. meles reads ar with a reader of its own (GNU and BSD long
+  names; symbol tables are skipped), as a stream and with the limits of
+  the images. Members are scanned as `/usr/lib/libfoo.a!/foo.o`; the
+  control and data archives of a package are decompressed and their
+  files scanned as `/pkgs/tool.deb!/data.tar.xz!/usr/bin/tool`. An
+  archive it cannot read through, or any with unpacking turned off, is
+  reported as skipped (`meles.Unsupported.Archive`).
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above

@@ -26,6 +26,11 @@ const SigFilesystemImage = "meles.Unsupported.FilesystemImage"
 // over a limit, nested too deep, or unpacking turned off).
 const SigCompression = "meles.Unsupported.Compression"
 
+// SigArchive marks an archive whose members were not scanned: clamd does
+// not open the format, and meles could not either (broken, over a limit,
+// nested too deep, or unpacking turned off).
+const SigArchive = "meles.Unsupported.Archive"
+
 // DetectPeek is how many bytes from the start of a file DetectImage needs:
 // the btrfs and ReiserFS superblocks lie at 64 KiB.
 const DetectPeek = 72 << 10

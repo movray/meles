@@ -1,0 +1,117 @@
+package scan
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/movray/meles/internal/engine/fake"
+	"github.com/movray/meles/internal/extract"
+	"github.com/movray/meles/internal/source"
+	"github.com/movray/meles/internal/spool"
+	"github.com/movray/meles/internal/testimage"
+)
+
+// arOf is an ar archive of members (name, content, ...), with GNU short
+// names.
+func arOf(members ...string) string {
+	out := "!<arch>\n"
+	for i := 0; i < len(members); i += 2 {
+		name, content := members[i], members[i+1]
+		out += fmt.Sprintf("%-16s%-12s%-6s%-6s%-8s%-10d`\n", name, "0", "0", "0", "100644", len(content)) + content
+		if len(content)%2 == 1 {
+			out += "\n"
+		}
+	}
+	return out
+}
+
+// clamd opens neither ar archives nor Debian packages: meles walks their
+// members, and the files in the data archive of a package one by one.
+func TestScanAr(t *testing.T) {
+	eicar := testimage.EICAR()
+	control := string(gzipOf(t, tarOf(t, "./control", "Package: tool\n")))
+	data := tarOf(t, "./usr/bin/eicar.com", eicar, "./usr/share/doc/tool/README", "hello\n")
+	deb := func(dataName, data string) string {
+		return arOf("debian-binary", "2.0\n", "control.tar.gz", control, dataName, data)
+	}
+	debXz := deb("data.tar.xz", string(xzCompress(t, data)))
+	if strings.Contains(debXz, eicar) {
+		t.Fatal("EICAR is readable in the package: the test would not show what clamd misses")
+	}
+	build := func(files map[string]string) any {
+		img, err := testimage.Build([]testimage.Layer{{Files: files}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	reg := serve(t, map[string]any{
+		"deb":     build(map[string]string{"/var/cache/apt/archives/tool.deb": debXz}),
+		"zst":     build(map[string]string{"/pkgs/tool.deb": deb("data.tar.zst", string(zstdOf(t, data)))}),
+		"plain":   build(map[string]string{"/pkgs/tool.deb": deb("data.tar", string(data))}),
+		"lib":     build(map[string]string{"/usr/lib/libtool.a": arOf("/", "\x00\x00\x00\x00", "tool.o/", "\x7fELF object", "eicar.o/", eicar)}),
+		"broken":  build(map[string]string{"/pkgs/tool.deb": deb("data.tar.xz", "not xz at all")}),
+		"cut":     build(map[string]string{"/usr/lib/libtool.a": arOf("tool.o/", "object", "eicar.o/", eicar)[:150]}),
+		"in-zstd": build(map[string]string{"/pkgs/debs.tar.zst": string(zstdOf(t, tarOf(t, "tool.deb", debXz)))}),
+	})
+
+	tests := []struct {
+		name         string
+		ref          string
+		spoolSize    int64 // 0: no spool, unpacking off
+		wantFindings []string
+		wantSkipped  []string
+	}{
+		{"Debian package with xz", "deb", 64 << 20, []string{"/var/cache/apt/archives/tool.deb!/data.tar.xz!/usr/bin/eicar.com present"}, nil},
+		{"Debian package with zstd", "zst", 64 << 20, []string{"/pkgs/tool.deb!/data.tar.zst!/usr/bin/eicar.com present"}, nil},
+		{"Debian package uncompressed", "plain", 64 << 20, []string{"/pkgs/tool.deb!/data.tar!/usr/bin/eicar.com present"}, nil},
+		{"static library", "lib", 64 << 20, []string{"/usr/lib/libtool.a!/eicar.o present"}, nil},
+		{"package in a compressed archive", "in-zstd", 64 << 20, []string{"/pkgs/debs.tar.zst!/tool.deb!/data.tar.xz!/usr/bin/eicar.com present"}, nil},
+		{"broken data archive", "broken", 64 << 20, nil, []string{"/pkgs/tool.deb " + extract.SigArchive}},
+		// The raw member is scanned before the archive is found cut off.
+		{"cut off", "cut", 64 << 20, nil, []string{"/usr/lib/libtool.a " + extract.SigArchive}},
+		// Not unpacked without a spool: skipped, never clean. The raw bytes
+		// of the library hold EICAR as they are.
+		{"unpacking off", "deb", 0, nil, []string{"/var/cache/apt/archives/tool.deb " + extract.SigArchive}},
+		{"unpacking off, library", "lib", 0, []string{"/usr/lib/libtool.a present"}, []string{"/usr/lib/libtool.a " + extract.SigArchive}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newScanner(&fake.Engine{}, NewCache(10))
+			s.Limits.MaxFileSize = 16 << 20
+			dir := t.TempDir()
+			if tt.spoolSize > 0 {
+				s.Spool = spool.New(dir, tt.spoolSize)
+			}
+			rep, err := s.Scan(context.Background(), reg.Ref(tt.ref), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := findings(rep); fmt.Sprint(got) != fmt.Sprint(tt.wantFindings) {
+				t.Errorf("findings = %v, want %v", got, tt.wantFindings)
+			}
+			if got := skippedEntries(rep); fmt.Sprint(got) != fmt.Sprint(tt.wantSkipped) || rep.Complete != (len(got) == 0) {
+				t.Errorf("skipped = %v, complete = %v, want %v", got, rep.Complete, tt.wantSkipped)
+			}
+			if left, _ := os.ReadDir(dir); len(left) != 0 {
+				t.Errorf("files left in the spool directory: %v", left)
+			}
+		})
+	}
+}
+
+func gzipOf(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	w.Write(b)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
