@@ -373,3 +373,50 @@ func TestRealClamdEROFS(t *testing.T) {
 		t.Errorf("findings = %+v, skipped = %+v, complete = %v", f, rep.Skipped(), rep.Complete)
 	}
 }
+
+// An encrypted archive is skipped, not clean: clamd cannot look into it
+// and answers Heuristics.Encrypted.Zip with AlertEncrypted (set by the
+// chart and hack/ci/mini-clamd.sh).
+func TestRealClamdEncryptedZip(t *testing.T) {
+	c := realClamd(t)
+	// A stored entry with the encryption flag set: clamd goes by the flag,
+	// the content needs no real encryption.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "secret.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(strings.Repeat("meles ", 100)))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := buf.Bytes()
+	// General purpose flag bit 0 in the local header (offset 6) and the
+	// central directory header (offset 8).
+	b[6] |= 1
+	cd := bytes.Index(b, []byte("PK\x01\x02"))
+	b[cd+8] |= 1
+
+	reg, err := testimage.Serve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	img, err := testimage.Build([]testimage.Layer{{CreatedBy: "COPY secret.zip /", Files: map[string]string{"/secret.zip": string(b)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Push("enc", img); err != nil {
+		t.Fatal(err)
+	}
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 1, Source: source.Options{Insecure: true}}
+	rep, err := s.Scan(context.Background(), reg.Ref("enc"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := rep.Skipped()
+	if rep.Infected() || rep.Complete || len(sk) != 1 || sk[0].Path != "/secret.zip" || sk[0].Signature != "Heuristics.Encrypted.Zip" {
+		t.Errorf("infected = %v, complete = %v, skipped = %+v; want /secret.zip skipped as Heuristics.Encrypted.Zip", rep.Infected(), rep.Complete, sk)
+	}
+}

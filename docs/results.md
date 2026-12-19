@@ -62,8 +62,9 @@ It does not mean that the image is safe:
 - Malware without a signature is not found. New or targeted code can pass
   until a signature exists. That is why the operator rescans when the
   signatures change.
-- Content that clamd cannot read, such as encrypted archives, is not
-  inspected.
+- Content that needs a key is not inspected. Encrypted archives are
+  reported as skipped, so the report is incomplete (clamd's
+  `AlertEncrypted`, which the chart sets; set it in your own clamd too).
 - A scan looks at files. What a process downloads or does at runtime is out
   of reach: that needs runtime detection.
 - It says nothing about vulnerabilities, misconfigurations or who built the
@@ -83,6 +84,7 @@ signature you can use in an ignore rule:
 | `meles.Limits.MaxFileSize` | The file is larger than `--max-file-size` (`scan.maxFileSize`, default 768M). | Raise it, up to 2047M. Larger files, such as big ML models, cannot be scanned by ClamAV at all. |
 | `meles.Limits.StreamMaxLength` | clamd refused the stream as too large. | Raise `StreamMaxLength` in clamd. The chart keeps it in line with `scan.maxFileSize`. |
 | `Heuristics.Limits.Exceeded.*` | clamd could not finish the file within its limits, for example with very large binaries or deeply nested archives. | Raise the limit in the name (`clamd.maxScanSize`, `maxScanTime`, `maxFiles`, `maxRecursion`), then rescan. |
+| `Heuristics.Encrypted.*` | The file is an encrypted archive (zip, 7z, rar) or document: clamd cannot look into it without the password. | Check where it comes from (test data of a package often holds encrypted samples). Ignore it with its `sha256` if you trust it. |
 | `meles.Unsupported.TarEntry` | The layer has a tar entry of a type meles does not read. | Look at the file. Ignore it if it is harmless. |
 | `meles.Unsupported.FilesystemImage` | The file or layer is a filesystem or disk image meles does not unpack (XFS, btrfs, qcow2, ... also inside gzip, xz, zstd or bzip2), a squashfs, EROFS, ext4 or FAT image, a partitioned disk or an initramfs that could not be read (ext2/ext3 or ext4 without metadata checksums, EROFS compressed with zstd or deflate or with partial compressed references, an initramfs with lz4 or lzma compression, a broken image), a partition with such a format, or an image more than two levels deep (in an image in an image of the layer). clamd scanned it as a whole, which finds what is stored uncompressed, but not the files in it one by one. The reason names the format. | Check where the image comes from (a VM disk of KubeVirt, test data of a package). Ignore it with its `sha256` if you trust it. |
 | `meles.Limits.MaxSpoolSize` | An image to unpack (squashfs, EROFS, ext4, FAT, a partitioned disk) did not fit into the free spool space (`--max-spool-size`, `scan.spool.maxSize`), so it was not unpacked. Several large images scanned at once share the space. | Raise the spool size (and the volume), then rescan. |

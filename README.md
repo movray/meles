@@ -313,8 +313,8 @@ A rule matches when all of its set fields match; it needs at least one of
 `?` within a path segment, `**` across segments), `image` is a repository
 glob or an image digest `sha256:…`, `sha256` names exactly one file content
 (the JSON output has the hash of every finding and skipped file). Skipped
-files have signatures too: clamd's `Heuristics.Limits.Exceeded.*`, or
-`meles.Limits.MaxFileSize`, `meles.Limits.StreamMaxLength` and
+files have signatures too: clamd's `Heuristics.Limits.Exceeded.*` and
+`Heuristics.Encrypted.*`, or `meles.Limits.MaxFileSize`, `meles.Limits.StreamMaxLength` and
 `meles.Unsupported.TarEntry`.
 
 `evidence` lists facts that somebody else can check, one per line (at most

@@ -197,7 +197,8 @@ Errors are never clean either, whatever `--exit-code` says.
 
 Skipped files have signatures like findings (`meles.Limits.MaxFileSize`,
 `meles.Limits.StreamMaxLength`, `meles.Unsupported.TarEntry`, clamd's
-`Heuristics.Limits.Exceeded.*`), so ignore rules treat both alike.
+`Heuristics.Limits.Exceeded.*` and `Heuristics.Encrypted.*`), so ignore
+rules treat both alike.
 
 ### Limits in clamd
 
@@ -208,6 +209,7 @@ The Helm chart derives clamd's limits from a few values:
 | `StreamMaxLength` | `scan.maxFileSize` | the largest file meles sends |
 | `MaxFileSize` | `clamd.maxScanSize` (at most 2 GiB) | it also limits content clamd unpacks from a file: random bytes in a Go binary can look like a ZIP header claiming a gigabyte |
 | `MaxScanSize`, `MaxScanTime`, `MaxFiles`, `MaxRecursion` | `clamd.*` | per file including unpacked content |
+| `AlertExceedsMax`, `AlertEncrypted` | `yes` | without them clamd answers OK for a file over a limit or an encrypted archive it could not look into; with them meles lists such files as skipped |
 | `IdleTimeout`, `ReadTimeout` | from `clamd.maxScanTime` plus a minute | clamd closes a silent session while it still scans a large archive |
 
 The clients' `--clamd-timeout` follows `clamd.maxScanTime` as well.

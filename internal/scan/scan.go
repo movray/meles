@@ -106,6 +106,11 @@ type layerResult struct {
 // the files were not fully scanned.
 const limitSignaturePrefix = "Heuristics.Limits.Exceeded"
 
+// encryptedSignaturePrefix marks clamd results for encrypted archives and
+// documents (with AlertEncrypted): clamd could not look into them, so their
+// content was not scanned. Without AlertEncrypted clamd answers OK.
+const encryptedSignaturePrefix = "Heuristics.Encrypted"
+
 type hit struct {
 	path, signature, sha256 string
 	// outer is the image the file was unpacked from, if any.
@@ -440,9 +445,12 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 	if sig == "" {
 		return nil
 	}
-	if strings.HasPrefix(sig, limitSignaturePrefix) {
+	switch {
+	case strings.HasPrefix(sig, limitSignaturePrefix):
 		j.res.limited = append(j.res.limited, extract.Skipped{Path: j.path, Size: size(), Reason: "engine limit exceeded (" + sig + ")", Signature: sig, SHA256: h})
-	} else {
+	case strings.HasPrefix(sig, encryptedSignaturePrefix):
+		j.res.limited = append(j.res.limited, extract.Skipped{Path: j.path, Size: size(), Reason: "encrypted, its content could not be scanned (" + sig + ")", Signature: sig, SHA256: h})
+	default:
 		j.res.hits = append(j.res.hits, hit{j.path, sig, h, j.outer})
 	}
 	return nil
