@@ -201,6 +201,10 @@ func detectRaw(head []byte) string {
 		return ""
 	case at(head, 0, "hsqs"), at(head, 0, "sqsh"):
 		return "squashfs"
+	case at(head, 0, "\x7fELF") && at(head, 8, "AI\x02"):
+		// An AppImage of type 2: a runtime ELF with a squashfs image after
+		// it. clamd scans the ELF, but does not read the squashfs.
+		return "AppImage"
 	case at(head, 1024, "\xe2\xe1\xf5\xe0"):
 		return "EROFS"
 	case isCpio(head):

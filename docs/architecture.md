@@ -162,6 +162,13 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   (`meles.Unsupported.Compression`); what was scanned before stays in the
   report. An image in such a wrapper (`ext4 in zstd`) is unpacked as an
   image.
+- **AppImages are unpacked**: a runtime ELF with a squashfs image after
+  it (type 2, recognised by the magic in the ELF header). clamd scans
+  the ELF, but does not read the squashfs. meles finds where the ELF ends,
+  as the AppImage runtime computes it (after its section header table,
+  its last section or segment), scans the runtime as
+  `/opt/tool.AppImage!/(runtime)` and the files of the squashfs image as
+  `/opt/tool.AppImage!/usr/bin/tool`, through the spool like any image.
 - **ar archives and Debian packages are unpacked**: static libraries
   (`.a`) and `.deb` files. clamd opens neither (checked with ClamAV 1.4.7
   and 1.5.5): it sees the raw bytes of a static library, but not its

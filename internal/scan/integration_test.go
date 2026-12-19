@@ -547,3 +547,24 @@ func TestRealClamdPhar(t *testing.T) {
 		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
 	}
 }
+
+// TestRealClamdAppImage scans EICAR in the squashfs image of an AppImage,
+// which clamd does not read.
+func TestRealClamdAppImage(t *testing.T) {
+	c := realClamd(t)
+	sq := squashfsImage(t, map[string]string{"/usr/bin/eicar.com": testimage.EICAR(), "/AppRun": strings.Repeat("#!/bin/sh\n", 1000)})
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{"/opt/tool.AppImage": string(appImageRuntimeELF()) + sq}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/opt/tool.AppImage!/usr/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
+	}
+}

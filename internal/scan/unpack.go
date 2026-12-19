@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -65,6 +67,8 @@ func fsKind(format string) string {
 
 func isDisk(format string) bool { return format == "GPT disk" || format == "MBR disk" }
 
+func isAppImage(format string) bool { return format == "AppImage" }
+
 // isCompressed reports whether format is a compression of
 // extract.Compression.
 func isCompressed(format string) bool { return format == "zstd" || format == "lz4" || format == "lzma" }
@@ -94,7 +98,7 @@ func isCpio(format string) bool { return format == "cpio" || strings.HasPrefix(f
 
 // unpackable reports whether a file of format image is unpacked.
 func (s *Scanner) unpackable(image string) bool {
-	return s.Spool != nil && (fsKind(image) != "" || isDisk(image) || isCpio(image))
+	return s.Spool != nil && (fsKind(image) != "" || isDisk(image) || isCpio(image) || isAppImage(image))
 }
 
 // errUnpack wraps an error of the image itself (corrupt, unsupported, over
@@ -439,6 +443,9 @@ func (w *imageWalk) walk(format string) (err error) {
 	if isCpio(format) {
 		return w.walkCpio()
 	}
+	if isAppImage(format) {
+		return w.walkAppImage()
+	}
 	if isArchive(format) {
 		if err := w.queueRaw(w.outer, 0, w.f.Size()); err != nil {
 			return err
@@ -471,6 +478,70 @@ func (w *imageWalk) walkCpio() error {
 		return &errUnpack{err}
 	}
 	return err
+}
+
+// appImageRuntime names the runtime ELF of an AppImage, as in
+// /opt/tool.AppImage!/(runtime).
+const appImageRuntime = "/(runtime)"
+
+// walkAppImage queues the runtime ELF of an AppImage as one file and the
+// files of the squashfs image after it as p!/path. The image starts where
+// the ELF ends, as the AppImage runtime computes it: after its section
+// header table, its last section or its last segment.
+func (w *imageWalk) walkAppImage() error {
+	size := w.f.Size()
+	ef, err := elf.NewFile(w.f)
+	if err != nil {
+		return &errUnpack{fmt.Errorf("runtime: %w", err)}
+	}
+	defer ef.Close()
+	end, err := elfEnd(ef, w.f)
+	if err != nil {
+		return &errUnpack{err}
+	}
+	if end <= 0 || end >= size {
+		return &errUnpack{fmt.Errorf("no squashfs image after the runtime of %d bytes", end)}
+	}
+	magic := make([]byte, 4)
+	if _, err := w.f.ReadAt(magic, end); err != nil || (string(magic) != "hsqs" && string(magic) != "sqsh") {
+		return &errUnpack{fmt.Errorf("no squashfs image at offset %d", end)}
+	}
+	if err := w.queueRaw(w.outer+innerSep+appImageRuntime, 0, end); err != nil {
+		return err
+	}
+	return w.walkFS("squashfs", size-end, end, w.outer+innerSep)
+}
+
+// elfEnd returns the offset after the last byte of the ELF file ef in r:
+// its section header table, a section or a segment, whichever ends last.
+func elfEnd(ef *elf.File, r io.ReaderAt) (int64, error) {
+	var shoff, shentsize, shnum int64
+	switch ef.Class {
+	case elf.ELFCLASS64:
+		var h elf.Header64
+		if err := binary.Read(io.NewSectionReader(r, 0, int64(binary.Size(h))), ef.ByteOrder, &h); err != nil {
+			return 0, fmt.Errorf("runtime header: %w", err)
+		}
+		shoff, shentsize, shnum = int64(h.Shoff), int64(h.Shentsize), int64(h.Shnum)
+	case elf.ELFCLASS32:
+		var h elf.Header32
+		if err := binary.Read(io.NewSectionReader(r, 0, int64(binary.Size(h))), ef.ByteOrder, &h); err != nil {
+			return 0, fmt.Errorf("runtime header: %w", err)
+		}
+		shoff, shentsize, shnum = int64(h.Shoff), int64(h.Shentsize), int64(h.Shnum)
+	default:
+		return 0, fmt.Errorf("runtime of ELF class %v", ef.Class)
+	}
+	end := shoff + shentsize*shnum
+	for _, s := range ef.Sections {
+		if s.Type != elf.SHT_NOBITS {
+			end = max(end, int64(s.Offset+s.FileSize))
+		}
+	}
+	for _, p := range ef.Progs {
+		end = max(end, int64(p.Off+p.Filesz))
+	}
+	return end, nil
 }
 
 // walkDisk queues the files of each partition's filesystem as pN/path.
