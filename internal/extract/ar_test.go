@@ -26,7 +26,7 @@ func arMember(name, content string) string {
 // arEntries walks b and lists its members as "name size content".
 func arEntries(b []byte) ([]string, error) {
 	var out []string
-	err := WalkAr(bytes.NewReader(b), func(e ArEntry) error {
+	err := WalkAr(bytes.NewReader(b), func(e Member) error {
 		content, err := io.ReadAll(e.Content)
 		if err != nil {
 			return err
@@ -88,7 +88,7 @@ func TestWalkArCallback(t *testing.T) {
 	in := arMagic + arMember("a.o", "aaaa") + arMember("b.o", "bbb") + arMember("c.o", "c")
 	var names []string
 	stop := errors.New("stop")
-	err := WalkAr(strings.NewReader(in), func(e ArEntry) error {
+	err := WalkAr(strings.NewReader(in), func(e Member) error {
 		names = append(names, e.Name)
 		if e.Name == "b.o" {
 			return stop

@@ -73,7 +73,9 @@ func isCompressed(format string) bool { return format == "zstd" || format == "lz
 // archive goes through the spool like an image: clamd scans it as a whole
 // too, which covers what is in no member (the scripts in the header of an
 // RPM package, symbol tables), then its members are queued.
-func isArchive(format string) bool { return format == "ar" || format == "deb" || format == "rpm" }
+func isArchive(format string) bool {
+	return format == "ar" || format == "deb" || format == "rpm" || format == "phar"
+}
 
 // streamSkipped is the entry for the file at p of a stream format that
 // was not unpacked, or not completely, for reason.
@@ -217,6 +219,8 @@ func (w *imageWalk) walkStream(format string, r io.Reader) (err error) {
 		return w.walkAr(format == "deb", r)
 	case "rpm":
 		return w.walkRpm(r)
+	case "phar":
+		return w.walkPhar(r)
 	}
 	name, dr := extract.Decompress(bufio.NewReader(r))
 	if dr == nil || name != format {
@@ -328,6 +332,27 @@ func (w *imageWalk) walkRpm(r io.Reader) error {
 	return nil
 }
 
+// walkPhar queues the files of a PHAR archive (extract.WalkPhar) as
+// p!/path.
+func (w *imageWalk) walkPhar(r io.Reader) error {
+	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	err := extract.WalkPhar(r, w.s.Limits.MaxLayerSize, func(e extract.Member) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		queued = w.queueFile(inner, w.outer+innerSep, e.Name, e.Size, e.Content)
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	return nil
+}
+
 // isDebTar reports whether name is the control or data archive of a
 // Debian package, such as data.tar.xz.
 func isDebTar(name string) bool {
@@ -341,7 +366,7 @@ func (w *imageWalk) walkAr(deb bool, r io.Reader) error {
 	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
 	prefix := w.outer + innerSep
 	var queued error
-	err := extract.WalkAr(r, func(e extract.ArEntry) error {
+	err := extract.WalkAr(r, func(e extract.Member) error {
 		if queued = w.ctx.Err(); queued != nil {
 			return queued
 		}

@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
@@ -159,6 +160,68 @@ func TestScanRpm(t *testing.T) {
 		t.Errorf("findings = %v, want %v", got, want)
 	}
 	if got, want := fmt.Sprint(skippedEntries(rep)), "[/pkgs/broken.rpm "+extract.SigArchive+"]"; got != want {
+		t.Errorf("skipped = %v, want %v", got, want)
+	}
+}
+
+// pharOf is a PHAR archive in the native format whose files (name,
+// content, ...) are compressed with gzip (raw deflate, as PHP writes it).
+func pharOf(t *testing.T, files ...string) string {
+	t.Helper()
+	le := binary.LittleEndian
+	var entries, data []byte
+	for i := 0; i < len(files); i += 2 {
+		var b bytes.Buffer
+		w, _ := flate.NewWriter(&b, flate.BestCompression)
+		w.Write([]byte(files[i+1]))
+		w.Close()
+		entries = le.AppendUint32(entries, uint32(len(files[i])))
+		entries = append(entries, files[i]...)
+		entries = le.AppendUint32(entries, uint32(len(files[i+1])))
+		entries = le.AppendUint32(entries, 0)
+		entries = le.AppendUint32(entries, uint32(b.Len()))
+		entries = le.AppendUint32(entries, 0)
+		entries = le.AppendUint32(entries, 0o644|0x1000)
+		entries = le.AppendUint32(entries, 0)
+		data = append(data, b.Bytes()...)
+	}
+	m := le.AppendUint32(nil, uint32(len(files)/2))
+	m = append(m, 0x11, 0x10)
+	m = le.AppendUint32(m, 0)
+	m = le.AppendUint32(m, 0)
+	m = le.AppendUint32(m, 0)
+	m = append(m, entries...)
+	out := "#!/usr/bin/env php\n<?php Phar::mapPhar(); __HALT_COMPILER(); ?>\r\n"
+	return out + string(le.AppendUint32(nil, uint32(len(m)))) + string(m) + string(data)
+}
+
+// clamd does not open PHAR archives: meles reads their files, also the
+// compressed ones. The archive is scanned as a whole too (its stub).
+func TestScanPhar(t *testing.T) {
+	eicar := testimage.EICAR()
+	phar := pharOf(t, "src/Tool.php", "<?php class Tool {}", "bin/eicar.com", strings.Repeat("padding ", 100)+eicar)
+	if strings.Contains(phar, eicar) {
+		t.Fatal("EICAR is readable in the archive: the test would not show what clamd misses")
+	}
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/usr/local/bin/tool.phar": phar,
+		"/usr/local/bin/cut.phar":  phar[:len(phar)-20],
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := newScanner(&fake.Engine{}, NewCache(10))
+	s.Limits.MaxFileSize = 16 << 20
+	s.Spool = spool.New(t.TempDir(), 64<<20)
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(findings(rep)), "[/usr/local/bin/tool.phar!/bin/eicar.com present]"; got != want {
+		t.Errorf("findings = %v, want %v", got, want)
+	}
+	if got, want := fmt.Sprint(skippedEntries(rep)), "[/usr/local/bin/cut.phar "+extract.SigArchive+"]"; got != want {
 		t.Errorf("skipped = %v, want %v", got, want)
 	}
 }

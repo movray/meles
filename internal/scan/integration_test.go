@@ -525,3 +525,25 @@ func TestRealClamdRpm(t *testing.T) {
 		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
 	}
 }
+
+// TestRealClamdPhar scans EICAR in a compressed file of a PHAR archive,
+// which clamd does not open.
+func TestRealClamdPhar(t *testing.T) {
+	c := realClamd(t)
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/usr/local/bin/tool.phar": pharOf(t, "src/Tool.php", "<?php class Tool {}", "bin/eicar.com", testimage.EICAR()),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/usr/local/bin/tool.phar!/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
+	}
+}

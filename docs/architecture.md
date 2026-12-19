@@ -182,6 +182,13 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   the initramfs: `/pkgs/tool.rpm!/usr/bin/tool`. A payload in another
   format (packages with files of 4 GiB and more use a stripped cpio
   format) is reported as skipped.
+- **PHAR archives are unpacked**, such as `composer.phar`, with a reader
+  of its own for the native format: clamd does not open them (PHAR in
+  the tar and zip formats it does). meles finds the end of the PHP stub,
+  checks that the manifest fits together and reads each file, decompressed
+  if it is compressed with gzip or bzip2, as `/usr/local/bin/tool.phar!/src/Tool.php`.
+  Data the manifest does not account for (after the files, other than a
+  signature; after a compressed stream) makes the archive skipped.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above

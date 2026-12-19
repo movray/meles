@@ -195,7 +195,7 @@ func FuzzWalkAr(f *testing.F) {
 	f.Add([]byte(arMagic + arMember("/", "\x00\x00") + arMember("//", "long-name.o/\n") + arMember("/0", "x")))
 	f.Add([]byte(arMagic + arMember("#1/8", "name.o\x00\x00body")))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		err := WalkAr(bytes.NewReader(data), func(e ArEntry) error {
+		err := WalkAr(bytes.NewReader(data), func(e Member) error {
 			n, err := io.Copy(io.Discard, e.Content)
 			if n > e.Size {
 				t.Fatalf("%s: %d bytes of content, size %d", e.Name, n, e.Size)
@@ -226,5 +226,22 @@ func FuzzWalkRpm(f *testing.F) {
 		if err == nil && !bytes.HasPrefix(data, []byte(rpmMagic)) {
 			t.Fatalf("no error for input without the RPM magic")
 		}
+	})
+}
+
+// FuzzWalkPhar feeds arbitrary bytes to WalkPhar. Whatever the input, it
+// must not panic or pass more content than a file's size.
+func FuzzWalkPhar(f *testing.F) {
+	f.Add(pharOf(pharStub, false, pharTestFile{"a.php", "<?php", false}))
+	f.Add(pharOf(pharStub, true, pharTestFile{"b.txt", strings.Repeat("x", 100), true}))
+	f.Add([]byte(pharStub))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		WalkPhar(bytes.NewReader(data), 1<<22, func(e Member) error {
+			n, err := io.Copy(io.Discard, e.Content)
+			if n > e.Size {
+				t.Fatalf("%s: %d bytes of content, size %d", e.Name, n, e.Size)
+			}
+			return err
+		})
 	})
 }

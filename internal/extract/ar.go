@@ -20,8 +20,9 @@ const (
 	arMaxName = 4096
 )
 
-// ArEntry is a member of an ar archive, as WalkAr passes it on.
-type ArEntry struct {
+// Member is a member of an ar archive or a file of a PHAR archive, as
+// WalkAr and WalkPhar pass them on.
+type Member struct {
 	// Name as in the archive, with the long names of GNU and BSD ar
 	// resolved, such as data.tar.xz or object.o.
 	Name string
@@ -34,10 +35,13 @@ type ArEntry struct {
 // Archive returns the name of an archive format of a file that starts
 // with head if clamd does not open it, else "": "deb" for a Debian package,
 // "ar" for any other ar archive, such as a static library, "rpm" for an
-// RPM package.
+// RPM package, "phar" for a PHAR archive in the native format.
 func Archive(head []byte) string {
 	if at(head, 0, rpmMagic) {
 		return "rpm"
+	}
+	if isPhar(head) {
+		return "phar"
 	}
 	if !bytes.HasPrefix(head, []byte(arMagic)) {
 		return ""
@@ -55,7 +59,7 @@ func Archive(head []byte) string {
 // error, so that no member is passed over: a header that is no ar header,
 // a name it cannot resolve, a member cut off. An error of fn is returned
 // unchanged.
-func WalkAr(r io.Reader, fn func(ArEntry) error) error {
+func WalkAr(r io.Reader, fn func(Member) error) error {
 	br := bufio.NewReader(r)
 	magic := make([]byte, len(arMagic))
 	if _, err := io.ReadFull(br, magic); err != nil || string(magic) != arMagic {
@@ -121,7 +125,7 @@ func WalkAr(r io.Reader, fn func(ArEntry) error) error {
 			name = strings.TrimSuffix(name, "/")
 		}
 		if name != "" {
-			if err := fn(ArEntry{Name: name, Size: size, Content: content}); err != nil {
+			if err := fn(Member{Name: name, Size: size, Content: content}); err != nil {
 				return err
 			}
 		}
