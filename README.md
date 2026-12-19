@@ -103,8 +103,10 @@ Kubernetes: [docs/getting-started.md](docs/getting-started.md).
   rules for cryptominers, Linux malware, webshells and attacks on
   containers, run by clamd as well.
 
-By default meles only reports, and it never deletes anything. It is no
-substitute for image signing, SBOMs or runtime detection.
+By default meles only reports, and it never deletes anything. It scans
+images, not nodes: no component reads a node's filesystem, talks to the
+kubelet or the container runtime, or runs privileged. It is no substitute
+for image signing, SBOMs or runtime detection.
 
 ## Documentation
 
