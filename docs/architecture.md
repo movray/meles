@@ -196,6 +196,16 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   if it is compressed with gzip or bzip2, as `/usr/local/bin/tool.phar!/src/Tool.php`.
   Data the manifest does not account for (after the files, other than a
   signature; after a compressed stream) makes the archive skipped.
+- **Recognised, but not unpacked**: files whose content clamd cannot see
+  and meles does not unpack are scanned as a whole and reported as
+  skipped, never clean: ELF files packed with UPX (clamd unpacks UPX in
+  Windows executables only; `meles.Unsupported.Packed`), self-extracting
+  shell archives made with makeself (`meles.Unsupported.SelfExtracting`),
+  files compressed with lzop, lzip or compress (`.Z`;
+  `meles.Unsupported.Compression`), and zip archives with entries
+  compressed by a method clamd does not decompress, such as zstd, xz or
+  PPMd (`meles.Unsupported.ZipMethod`). For the latter meles reads the
+  central directory, of a streamed archive from its last 4 MiB.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above

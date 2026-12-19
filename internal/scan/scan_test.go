@@ -724,3 +724,17 @@ func TestScanConfigCache(t *testing.T) {
 		t.Errorf("engine scanned %d streams, want 1", n)
 	}
 }
+
+func TestTailBuffer(t *testing.T) {
+	for _, writes := range [][]string{{"ab"}, {"abcdef"}, {"abc", "def", "gh"}, {"abcdefghij"}, {"a", "b", "c", "d", "e", "f", "g"}} {
+		tb := &tailBuffer{max: 4}
+		all := ""
+		for _, w := range writes {
+			tb.Write([]byte(w))
+			all += w
+		}
+		if want := all[max(0, len(all)-4):]; string(tb.bytes()) != want {
+			t.Errorf("%q: bytes = %q, want %q", writes, tb.bytes(), want)
+		}
+	}
+}

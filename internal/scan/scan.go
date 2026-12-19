@@ -117,6 +117,44 @@ type hit struct {
 	outer string
 }
 
+// zipTailMax is how many bytes from the end of a streamed zip archive are
+// kept to read its central directory.
+const zipTailMax = 4 << 20
+
+// tailBuffer keeps the last max bytes written to it, in a ring.
+type tailBuffer struct {
+	max  int
+	buf  []byte
+	pos  int // where the next byte goes
+	full bool
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.buf == nil {
+		t.buf = make([]byte, t.max)
+	}
+	if len(p) > t.max {
+		p = p[len(p)-t.max:]
+	}
+	for len(p) > 0 {
+		c := copy(t.buf[t.pos:], p)
+		p = p[c:]
+		if t.pos += c; t.pos == t.max {
+			t.pos, t.full = 0, true
+		}
+	}
+	return n, nil
+}
+
+// bytes returns the bytes kept, oldest first.
+func (t *tailBuffer) bytes() []byte {
+	if !t.full {
+		return t.buf[:t.pos]
+	}
+	return append(append([]byte(nil), t.buf[t.pos:]...), t.buf[:t.pos]...)
+}
+
 // bufferLimit is the largest file that is read into memory and queued, so
 // that small files are scanned in parallel while the layer is read on.
 // Larger files are streamed from the layer straight to one engine session;
@@ -140,6 +178,13 @@ type scanJob struct {
 	// a format clamd does not read and meles did not unpack it
 	// (extract.Compression, extract.Archive).
 	notUnpacked string
+	// skipSig and skipReason report the file as skipped once scanned:
+	// clamd cannot see its content and meles does not unpack it
+	// (extract.Unsupported).
+	skipSig, skipReason string
+	// zip is set for a zip archive, whose central directory is checked
+	// for methods clamd does not decompress (extract.ZipMethods).
+	zip bool
 	// outer is the image the file was unpacked from, if any.
 	outer string
 }
@@ -360,8 +405,14 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 	var r io.Reader
 	streamHash := sha256.New()
 	var streamed byteCounter
+	// The last bytes of a streamed zip archive hold its central directory.
+	zipTail := &tailBuffer{max: zipTailMax}
 	if j.stream != nil {
-		r = io.TeeReader(j.stream, io.MultiWriter(streamHash, &streamed))
+		w := io.MultiWriter(streamHash, &streamed)
+		if j.zip {
+			w = io.MultiWriter(streamHash, &streamed, zipTail)
+		}
+		r = io.TeeReader(j.stream, w)
 	} else {
 		r = bytes.NewReader(j.data)
 	}
@@ -427,7 +478,7 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		}
 		return fmt.Errorf("scan %s: %w", j.path, err)
 	}
-	if sig == "" && j.image == "" && j.notUnpacked == "" {
+	if sig == "" && j.image == "" && j.notUnpacked == "" && j.skipSig == "" && !j.zip {
 		return nil
 	}
 	h, err := sum()
@@ -445,6 +496,18 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		// clamd scanned the raw bytes, which finds what is stored
 		// uncompressed, but not the files in it one by one.
 		j.res.images = append(j.res.images, extract.ImageSkipped(j.path, j.image, size(), h))
+	}
+	if j.skipSig != "" {
+		j.res.images = append(j.res.images, extract.Skipped{Path: j.path, Size: size(), Reason: j.skipReason, Signature: j.skipSig, SHA256: h})
+	}
+	if j.zip {
+		tail := j.data
+		if tail == nil {
+			tail = zipTail.bytes()
+		}
+		if reason := extract.ZipMethods(tail, size()); reason != "" {
+			j.res.images = append(j.res.images, extract.Skipped{Path: j.path, Size: size(), Reason: reason, Signature: extract.SigZipMethod, SHA256: h})
+		}
 	}
 	if j.notUnpacked != "" {
 		j.res.images = append(j.res.images, streamSkipped(j.path, j.notUnpacked, size(), h,
@@ -677,7 +740,10 @@ func (s *Scanner) classify(job *scanJob, head []byte, nest bool) string {
 			return c
 		}
 		job.notUnpacked = c
+		return ""
 	}
+	job.skipSig, job.skipReason = extract.Unsupported(head)
+	job.zip = extract.IsZip(head)
 	return ""
 }
 
