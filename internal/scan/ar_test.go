@@ -69,9 +69,11 @@ func TestScanAr(t *testing.T) {
 		wantSkipped  []string
 	}{
 		{"Debian package with xz", "deb", 64 << 20, []string{"/var/cache/apt/archives/tool.deb!/data.tar.xz!/usr/bin/eicar.com present"}, nil},
-		{"Debian package with zstd", "zst", 64 << 20, []string{"/pkgs/tool.deb!/data.tar.zst!/usr/bin/eicar.com present"}, nil},
-		{"Debian package uncompressed", "plain", 64 << 20, []string{"/pkgs/tool.deb!/data.tar!/usr/bin/eicar.com present"}, nil},
-		{"static library", "lib", 64 << 20, []string{"/usr/lib/libtool.a!/eicar.o present"}, nil},
+		// The archive is scanned as a whole too, where the fake engine
+		// finds EICAR if it is readable (zstd keeps a short file as is).
+		{"Debian package with zstd", "zst", 64 << 20, []string{"/pkgs/tool.deb present", "/pkgs/tool.deb!/data.tar.zst!/usr/bin/eicar.com present"}, nil},
+		{"Debian package uncompressed", "plain", 64 << 20, []string{"/pkgs/tool.deb present", "/pkgs/tool.deb!/data.tar!/usr/bin/eicar.com present"}, nil},
+		{"static library", "lib", 64 << 20, []string{"/usr/lib/libtool.a present", "/usr/lib/libtool.a!/eicar.o present"}, nil},
 		{"package in a compressed archive", "in-zstd", 64 << 20, []string{"/pkgs/debs.tar.zst!/tool.deb!/data.tar.xz!/usr/bin/eicar.com present"}, nil},
 		{"broken data archive", "broken", 64 << 20, nil, []string{"/pkgs/tool.deb " + extract.SigArchive}},
 		// The raw member is scanned before the archive is found cut off.

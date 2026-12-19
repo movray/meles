@@ -69,12 +69,11 @@ func isDisk(format string) bool { return format == "GPT disk" || format == "MBR 
 // extract.Compression.
 func isCompressed(format string) bool { return format == "zstd" || format == "lz4" || format == "lzma" }
 
-// isStream reports whether format is unpacked as a stream without the
-// spool: a compression of extract.Compression or an archive of
-// extract.Archive.
-func isStream(format string) bool {
-	return isCompressed(format) || format == "ar" || format == "deb" || format == "rpm"
-}
+// isArchive reports whether format is an archive of extract.Archive. An
+// archive goes through the spool like an image: clamd scans it as a whole
+// too, which covers what is in no member (the scripts in the header of an
+// RPM package, symbol tables), then its members are queued.
+func isArchive(format string) bool { return format == "ar" || format == "deb" || format == "rpm" }
 
 // streamSkipped is the entry for the file at p of a stream format that
 // was not unpacked, or not completely, for reason.
@@ -118,7 +117,7 @@ const maxUnpackDepth = 2
 // spool, or cannot be read, is reported as skipped; if it is not larger
 // than the maximum file size, its raw bytes are scanned too.
 func (s *Scanner) unpack(ctx context.Context, res *layerResult, jobs chan<- scanJob, parent *imageWalk, p, format string, r io.Reader) error {
-	if isStream(format) {
+	if isCompressed(format) {
 		return s.unpackStream(ctx, res, jobs, parent, p, format, r)
 	}
 	h := sha256.New()
@@ -152,6 +151,13 @@ func (s *Scanner) unpack(ctx context.Context, res *layerResult, jobs chan<- scan
 	var ue *errUnpack
 	if !errors.As(err, &ue) {
 		return err
+	}
+	if isArchive(format) {
+		// Its raw bytes were scanned before its members.
+		res.mu.Lock()
+		res.images = append(res.images, streamSkipped(p, format, f.Size(), sum, fmt.Sprintf("could not be unpacked (%v)", ue.err)))
+		res.mu.Unlock()
+		return nil
 	}
 	res.mu.Lock()
 	res.images = append(res.images, extract.Skipped{Path: p, Size: f.Size(),
@@ -195,7 +201,8 @@ func (s *Scanner) unpackStream(ctx context.Context, res *layerResult, jobs chan<
 	return nil
 }
 
-// walkStream queues the content of r, a file of format (isStream):
+// walkStream queues the content of r, a file of format (isCompressed or
+// isArchive):
 // decompressed, the files of the tar archive in it or its content as one
 // file; the members of an ar archive. Errors of the content are returned
 // as *errUnpack, also a panic of a reader.
@@ -406,6 +413,12 @@ func (w *imageWalk) walk(format string) (err error) {
 	}
 	if isCpio(format) {
 		return w.walkCpio()
+	}
+	if isArchive(format) {
+		if err := w.queueRaw(w.outer, 0, w.f.Size()); err != nil {
+			return err
+		}
+		return w.walkStream(format, io.NewSectionReader(w.f, 0, w.f.Size()))
 	}
 	return w.walkFS(fsKind(format), w.f.Size(), 0, w.outer+innerSep)
 }

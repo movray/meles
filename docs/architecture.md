@@ -167,8 +167,10 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   and 1.5.5): it sees the raw bytes of a static library, but not its
   objects as files, and nothing of a package, whose data archive is
   compressed. meles reads ar with a reader of its own (GNU and BSD long
-  names; symbol tables are skipped), as a stream and with the limits of
-  the images. Members are scanned as `/usr/lib/libfoo.a!/foo.o`; the
+  names; symbol tables are skipped), through the spool and with the
+  limits of the images. The archive is scanned as a whole first, as
+  before, which covers what is in no member (symbol tables, the scripts in
+  the header of an RPM package); then its members are scanned as `/usr/lib/libfoo.a!/foo.o`; the
   control and data archives of a package are decompressed and their
   files scanned as `/pkgs/tool.deb!/data.tar.xz!/usr/bin/tool`. An
   archive it cannot read through, or any with unpacking turned off, is
