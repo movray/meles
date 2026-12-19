@@ -146,6 +146,22 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   has no magic number; meles checks its header field by field. One it
   cannot read through (data after a compressed archive, data that is no archive, an archive
   that is cut off) is scanned as a whole and reported as skipped.
+- **Files compressed with zstd, lz4 or lzma are decompressed**, such as a
+  `.tar.zst` package or a `.lzma` file. clamd decompresses gzip, xz and
+  bzip2 itself, but not these (checked with ClamAV 1.4.7 and 1.5.5), so
+  their content would pass as clean. meles decompresses them as a stream,
+  without the spool: a tar archive in them is walked file by file as
+  `/opt/pkg.tar.zst!/usr/bin/tool`, anything else is scanned as one file
+  `/doc/notes.txt.zst!`, which may again be an image or compressed (up to
+  the two levels of the images above). The compressed bytes are not sent
+  to clamd: it cannot read them. The limits of the images apply: each file
+  below `--max-file-size`, `--max-files` entries and `--max-layer-size`
+  bytes decompressed. A file that cannot be decompressed or read through
+  (broken, cut off, over a limit, nested deeper), or any such file with
+  unpacking turned off (`--max-spool-size 0`), is reported as skipped
+  (`meles.Unsupported.Compression`); what was scanned before stays in the
+  report. An image in such a wrapper (`ext4 in zstd`) is unpacked as an
+  image.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above

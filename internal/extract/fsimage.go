@@ -1,10 +1,12 @@
 package extract
 
 import (
+	"bufio"
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -18,6 +20,11 @@ import (
 // image meles does not unpack. clamd scans its raw bytes, but cannot see
 // the files in it: the scan is incomplete.
 const SigFilesystemImage = "meles.Unsupported.FilesystemImage"
+
+// SigCompression marks a compressed file whose content was not scanned:
+// clamd does not decompress the format, and meles could not either (broken,
+// over a limit, nested too deep, or unpacking turned off).
+const SigCompression = "meles.Unsupported.Compression"
 
 // DetectPeek is how many bytes from the start of a file DetectImage needs:
 // the btrfs and ReiserFS superblocks lie at 64 KiB.
@@ -52,6 +59,33 @@ func DetectImage(head []byte) string {
 	return ""
 }
 
+// Compression returns the name of the compression of a file that starts
+// with head if clamd does not decompress it (zstd, lz4, lzma), else "".
+// clamd reads gzip, xz and bzip2 itself. The caller checks DetectImage
+// first: an image in such a wrapper is unpacked as an image.
+func Compression(head []byte) string {
+	name, r := unwrap(head)
+	switch name {
+	case "zstd", "lz4":
+		return name
+	case "lzma":
+		// No magic number: the start must decompress, too.
+		var b [1]byte
+		if _, err := r.Read(b[:]); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return ""
+		}
+		return name
+	}
+	return ""
+}
+
+// Decompress returns a decompressor of r and the name of its compression,
+// as Compression or DetectImage named it from the start of r, or nil.
+func Decompress(r *bufio.Reader) (string, io.Reader) {
+	head, _ := r.Peek(16)
+	return decompress(head, r)
+}
+
 // unwrap returns a decompressor for head if it starts like one of the
 // wrappers.
 func unwrap(head []byte) (string, io.Reader) {
@@ -74,7 +108,7 @@ func decompress(head []byte, br io.Reader) (string, io.Reader) {
 		zr, err := zstd.NewReader(br, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
 			zstd.WithDecoderMaxWindow(maxWrapperWindow), zstd.WithDecoderMaxMemory(maxWrapperWindow))
 		if err == nil {
-			return "zstd", closingReader{zr}
+			return "zstd", newClosingReader(zr)
 		}
 	case len(head) > 4 && bytes.HasPrefix(head, []byte("BZh")) && head[3] >= '1' && head[3] <= '9':
 		return "bzip2", bzip2.NewReader(br)
@@ -92,17 +126,13 @@ func decompress(head []byte, br io.Reader) (string, io.Reader) {
 
 // isLzma reports whether head starts like an .lzma file (LZMA alone): it
 // has no magic number, so its 13-byte header is checked field by field as
-// xz-utils and the kernel write it: properties lc+lp*9+pb*45 with lc+lp at
-// most 4, a dictionary size of 2^n or 2^n+2^(n-1) from 4 KiB, an
-// uncompressed size that is unknown (all ones) or below 2^48, and the
-// first byte of the range coder, which is always zero.
+// xz-utils and the kernel write it: the properties 0x5d (lc=3, lp=0, pb=2,
+// the default of xz-utils and of the kernel's scripts), a dictionary size
+// of 2^n or 2^n+2^(n-1) from 4 KiB, an uncompressed size that is unknown
+// (all ones) or between 1 and 2^48, and the first byte of the range coder,
+// which is always zero.
 func isLzma(head []byte) bool {
-	if len(head) < 14 || head[0] >= 9*5*5 || head[13] != 0 {
-		return false
-	}
-	props := head[0]
-	lc, lp := props%9, (props/9)%5
-	if lc+lp > 4 {
+	if len(head) < 14 || head[0] != 0x5d || head[13] != 0 {
 		return false
 	}
 	dict := binary.LittleEndian.Uint32(head[1:])
@@ -113,15 +143,25 @@ func isLzma(head []byte) bool {
 		return false
 	}
 	size := binary.LittleEndian.Uint64(head[5:])
-	return size == ^uint64(0) || size < 1<<48
+	return size == ^uint64(0) || size > 0 && size < 1<<48
 }
 
-// closingReader releases a zstd decoder once it returned an error or EOF.
-type closingReader struct{ d *zstd.Decoder }
+// closingReader releases a zstd decoder once it returned an error or EOF,
+// and keeps returning that error.
+type closingReader struct {
+	d   *zstd.Decoder
+	err *error
+}
+
+func newClosingReader(d *zstd.Decoder) closingReader { return closingReader{d: d, err: new(error)} }
 
 func (c closingReader) Read(p []byte) (int, error) {
+	if *c.err != nil {
+		return 0, *c.err
+	}
 	n, err := c.d.Read(p)
 	if err != nil {
+		*c.err = err
 		c.d.Close()
 	}
 	return n, err

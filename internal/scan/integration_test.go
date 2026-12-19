@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
@@ -418,5 +419,58 @@ func TestRealClamdEncryptedZip(t *testing.T) {
 	sk := rep.Skipped()
 	if rep.Infected() || rep.Complete || len(sk) != 1 || sk[0].Path != "/secret.zip" || sk[0].Signature != "Heuristics.Encrypted.Zip" {
 		t.Errorf("infected = %v, complete = %v, skipped = %+v; want /secret.zip skipped as Heuristics.Encrypted.Zip", rep.Infected(), rep.Complete, sk)
+	}
+}
+
+// TestRealClamdCompressed scans EICAR in files compressed with zstd, lz4
+// and lzma, which clamd does not decompress: its hash signature only
+// matches the file meles unpacked.
+func TestRealClamdCompressed(t *testing.T) {
+	c := realClamd(t)
+	eicar := testimage.EICAR()
+	archive := tarOf(t, "usr/bin/eicar.com", eicar, "etc/padding", strings.Repeat("meles ", 10000))
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/opt/pkg.tar.zst": string(zstdOf(t, archive)),
+		"/opt/pkg.tar.lz4": string(lz4Of(t, archive, true)),
+		"/opt/eicar.lzma":  string(lzmaOf(t, []byte(eicar))),
+		"/opt/README.zst":  string(zstdOf(t, []byte(strings.Repeat("clean text ", 1000)))),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	for _, tt := range []struct {
+		name  string
+		spool *spool.Spool
+		want  string
+	}{
+		// clamd alone: nothing found, but the report says it is incomplete.
+		{"unpacking off", nil, ""},
+		{"unpacked", spool.New(t.TempDir(), 64<<20), "/opt/eicar.lzma! /opt/pkg.tar.lz4!/usr/bin/eicar.com /opt/pkg.tar.zst!/usr/bin/eicar.com"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: tt.spool}
+			rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, f := range rep.Findings() {
+				if !strings.Contains(strings.ToUpper(f.Signature), "EICAR") {
+					t.Errorf("finding %+v", f)
+				}
+				got = append(got, f.Path)
+			}
+			sort.Strings(got)
+			if strings.Join(got, " ") != tt.want {
+				t.Errorf("findings = %v, want %s", got, tt.want)
+			}
+			if tt.spool == nil && (rep.Complete || len(rep.Skipped()) != 4) {
+				t.Errorf("skipped = %+v, complete = %v; want all 4 compressed files skipped", rep.Skipped(), rep.Complete)
+			}
+			if tt.spool != nil && !rep.Complete {
+				t.Errorf("skipped = %+v, want complete", rep.Skipped())
+			}
+		})
 	}
 }

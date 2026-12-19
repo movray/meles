@@ -194,7 +194,8 @@ func TestIsLzma(t *testing.T) {
 		{"dictionary 3 x 2^n", hdr(0x5d, 3<<20, ^uint64(0), 0), true},
 		{"Go writer", lzmac(t, []byte("hello")), true},
 		{"properties out of range", hdr(225, 8<<20, ^uint64(0), 0), false},
-		{"lc+lp over 4", hdr(4+9*1, 8<<20, ^uint64(0), 0), false},
+		{"other properties", hdr(0x5e, 8<<20, ^uint64(0), 0), false},
+		{"empty", hdr(0x5d, 8<<20, 0, 0), false},
 		{"small dictionary", hdr(0x5d, 1024, ^uint64(0), 0), false},
 		{"odd dictionary", hdr(0x5d, 5<<20, ^uint64(0), 0), false},
 		{"size over 2^48", hdr(0x5d, 8<<20, 1<<50, 0), false},
@@ -205,6 +206,35 @@ func TestIsLzma(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isLzma(tt.head); got != tt.want {
 				t.Errorf("isLzma = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Compression names the compressions clamd does not read, and only those.
+func TestCompression(t *testing.T) {
+	text := bytes.Repeat([]byte("hello "), 1000)
+	tests := []struct {
+		name string
+		head []byte
+		want string
+	}{
+		{"zstd", zst(t, text), "zstd"},
+		{"lz4", lz4c(t, text, false), "lz4"},
+		{"legacy lz4", lz4c(t, text, true), "lz4"},
+		{"lzma", lzmac(t, text), "lzma"},
+		// clamd decompresses these itself.
+		{"gzip", gz(t, text), ""},
+		{"xz", xzc(t, text), ""},
+		{"plain", text, ""},
+		{"empty", nil, ""},
+		// A header that passes isLzma, but data that does not decompress.
+		{"lzma header with garbage", append([]byte{0x5d, 0, 0, 0x80, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0}, bytes.Repeat([]byte{0xff}, 64)...), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Compression(tt.head); got != tt.want {
+				t.Errorf("Compression = %q, want %q", got, tt.want)
 			}
 		})
 	}
