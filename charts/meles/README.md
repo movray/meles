@@ -13,9 +13,10 @@ as Falco; it replaces neither.
   (whiteout) still ships with the image and is still found, with the layer
   that added it and the one that deleted it.
 - **Looks inside what an image carries:** squashfs, EROFS, ext4 and FAT
-  images and partitioned disks (VM disks, boot images) are unpacked and their files
-  scanned one by one. OCI artifacts such as Helm charts and attestations are
-  scanned too.
+  images and partitioned disks (VM disks, boot images), initramfs archives,
+  AppImages, Debian, RPM and PHAR packages, static libraries and files
+  compressed with zstd, lz4 or lzma are unpacked and their files scanned one
+  by one. OCI artifacts such as Helm charts and attestations are scanned too.
 - **Findings are traceable:** signature, file, layer digest, Dockerfile
   instruction, platform, and the author of the YARA rule.
 - **Never falsely clean:** a file that could not be scanned makes the result
@@ -90,7 +91,7 @@ the [Kubernetes section of the README](https://github.com/movray/meles#kubernete
 | `server.httpRoute.*`, `server.ingress.*` | off | expose the UI (Gateway API or Ingress) |
 | `server.clusterReports.ignore` | `false` | create ignore rules from the web UI |
 | `scan.maxFileSize` | `768M` | larger files are skipped and make the result `Incomplete` |
-| `scan.spool.maxSize` | `4G` | disk space for unpacking filesystem and disk images; `0` turns it off |
+| `scan.spool.maxSize` | `4G` | disk space for unpacking filesystem and disk images and packages; `0` turns unpacking off |
 | `scan.registryMirrors` | `[]` | pull through a mirror first, e.g. a Harbor proxy cache |
 | `yara.defaultRules` | `true` | the chart's YARA rules |
 | `yara.extra` | `[]` | own YARA rules from ConfigMaps |
