@@ -67,7 +67,8 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   XFS, btrfs, ReiserFS, NTFS, FAT, qcow2, VMDK, VHD, VHDX, VDI, Android
   sparse images, disks with a GPT or MBR partition table and cpio archives
   in the newc format (initramfs), also inside
-  gzip, xz, zstd or bzip2 (the first 72 KiB are decompressed to look). clamd
+  gzip, xz, zstd, bzip2, lz4 or lzma (the first 72 KiB are decompressed to
+  look). clamd
   reads none of them (of an initramfs, only the first cpio archive): it
   would scan such a file as one opaque blob, and a
   disk with malware in it would pass as clean. meles still sends the raw
@@ -79,7 +80,14 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   hash signature, which only matches a file clamd extracted. A wrapper whose
   dictionary or window is over 64 MiB is not looked into. Unpacking a
   format needs a stable, maintained Go library; formats without one are
-  only recognised.
+  only recognised. The exception are simple formats that can be read as a
+  stream from start to end, such as cpio (newc): where the libraries do not
+  fit (they read only a single archive, pull in a large project or need
+  random access), meles reads such a format with a small reader of its own.
+  It parses only the header fields it needs, fails closed (what it cannot
+  read makes the file skipped, never clean), stays within the limits
+  below and has a fuzz target (`make fuzz`). Compression inside such a
+  format is still decompressed by existing libraries.
 - **squashfs, EROFS, ext4 and FAT images and partitioned disks (GPT, MBR)
   are unpacked** with go-diskfs (pure Go): a file in a layer or a whole
   layer (an OS image). go-diskfs reads EROFS compressed or not (lz4,
@@ -126,16 +134,78 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
 - **initramfs (cpio) archives are unpacked**, such as `/boot/initrd.img`
   in a layer or the initrd layer of an OS image. An initramfs is a sequence
   of cpio archives in the newc format, each possibly compressed with gzip,
-  xz, zstd or bzip2, with zero padding between them: dracut and
+  xz, zstd, bzip2, lz4 (also the kernel's legacy format) or lzma, with zero
+  padding between them: dracut and
   mkinitramfs put an early cpio with CPU microcode before the compressed
   main archive. clamd does not look into a compressed archive that follows
   another (checked with ClamAV 1.4.7), so the files of the main archive
   would pass as clean. meles walks all of them and scans each file as
   `/boot/initrd.img!/usr/bin/sh`, through the spool and with the limits of
   the images above; `--max-layer-size` also bounds the bytes decompressed,
-  with directory bodies and padding that hold no file. One it cannot read through (lz4 or lzma compression,
-  data after a compressed archive, data that is no archive, an archive
+  with directory bodies and padding that hold no file. An .lzma segment
+  has no magic number; meles checks its header field by field. One it
+  cannot read through (data after a compressed archive, data that is no archive, an archive
   that is cut off) is scanned as a whole and reported as skipped.
+- **Files compressed with zstd, lz4 or lzma are decompressed**, such as a
+  `.tar.zst` package or a `.lzma` file. clamd decompresses gzip, xz and
+  bzip2 itself, but not these (checked with ClamAV 1.4.7 and 1.5.5), so
+  their content would pass as clean. meles decompresses them as a stream,
+  without the spool: a tar archive in them is walked file by file as
+  `/opt/pkg.tar.zst!/usr/bin/tool`, anything else is scanned as one file
+  `/doc/notes.txt.zst!`, which may again be an image or compressed (up to
+  the two levels of the images above). The compressed bytes are not sent
+  to clamd: it cannot read them. The limits of the images apply: each file
+  below `--max-file-size`, `--max-files` entries and `--max-layer-size`
+  bytes decompressed. A file that cannot be decompressed or read through
+  (broken, cut off, over a limit, nested deeper), or any such file with
+  unpacking turned off (`--max-spool-size 0`), is reported as skipped
+  (`meles.Unsupported.Compression`); what was scanned before stays in the
+  report. An image in such a wrapper (`ext4 in zstd`) is unpacked as an
+  image.
+- **AppImages are unpacked**: a runtime ELF with a squashfs image after
+  it (type 2, recognised by the magic in the ELF header). clamd scans
+  the ELF, but does not read the squashfs. meles finds where the ELF ends,
+  as the AppImage runtime computes it (after its section header table,
+  its last section or segment), scans the runtime as
+  `/opt/tool.AppImage!/(runtime)` and the files of the squashfs image as
+  `/opt/tool.AppImage!/usr/bin/tool`, through the spool like any image.
+- **ar archives and Debian packages are unpacked**: static libraries
+  (`.a`) and `.deb` files. clamd opens neither (checked with ClamAV 1.4.7
+  and 1.5.5): it sees the raw bytes of a static library, but not its
+  objects as files, and nothing of a package, whose data archive is
+  compressed. meles reads ar with a reader of its own (GNU and BSD long
+  names; symbol tables are skipped), through the spool and with the
+  limits of the images. The archive is scanned as a whole first, as
+  before, which covers what is in no member (symbol tables, the scripts in
+  the header of an RPM package); then its members are scanned as `/usr/lib/libfoo.a!/foo.o`; the
+  control and data archives of a package are decompressed and their
+  files scanned as `/pkgs/tool.deb!/data.tar.xz!/usr/bin/tool`. An
+  archive it cannot read through, or any with unpacking turned off, is
+  reported as skipped (`meles.Unsupported.Archive`).
+- **RPM packages are unpacked** the same way: clamd does not open them.
+  meles skips the lead and both headers by their length fields, without
+  reading their tags, and walks the payload, a cpio archive compressed
+  with gzip, xz, zstd, bzip2, lzma or not at all, with the cpio reader of
+  the initramfs: `/pkgs/tool.rpm!/usr/bin/tool`. A payload in another
+  format (packages with files of 4 GiB and more use a stripped cpio
+  format) is reported as skipped.
+- **PHAR archives are unpacked**, such as `composer.phar`, with a reader
+  of its own for the native format: clamd does not open them (PHAR in
+  the tar and zip formats it does). meles finds the end of the PHP stub,
+  checks that the manifest fits together and reads each file, decompressed
+  if it is compressed with gzip or bzip2, as `/usr/local/bin/tool.phar!/src/Tool.php`.
+  Data the manifest does not account for (after the files, other than a
+  signature; after a compressed stream) makes the archive skipped.
+- **Recognised, but not unpacked**: files whose content clamd cannot see
+  and meles does not unpack are scanned as a whole and reported as
+  skipped, never clean: ELF files packed with UPX (clamd unpacks UPX in
+  Windows executables only; `meles.Unsupported.Packed`), self-extracting
+  shell archives made with makeself (`meles.Unsupported.SelfExtracting`),
+  files compressed with lzop, lzip or compress (`.Z`;
+  `meles.Unsupported.Compression`), and zip archives with entries
+  compressed by a method clamd does not decompress, such as zstd, xz or
+  PPMd (`meles.Unsupported.ZipMethod`). For the latter meles reads the
+  central directory, of a streamed archive from its last 4 MiB.
 - **Limits** against tar and zip bombs: total size per layer, size per file,
   number of files per layer. Paths are checked against traversal (`../`,
   absolute paths, symlinks out of the target). Files above
@@ -190,7 +260,8 @@ Errors are never clean either, whatever `--exit-code` says.
 
 Skipped files have signatures like findings (`meles.Limits.MaxFileSize`,
 `meles.Limits.StreamMaxLength`, `meles.Unsupported.TarEntry`, clamd's
-`Heuristics.Limits.Exceeded.*`), so ignore rules treat both alike.
+`Heuristics.Limits.Exceeded.*` and `Heuristics.Encrypted.*`), so ignore
+rules treat both alike.
 
 ### Limits in clamd
 
@@ -201,6 +272,7 @@ The Helm chart derives clamd's limits from a few values:
 | `StreamMaxLength` | `scan.maxFileSize` | the largest file meles sends |
 | `MaxFileSize` | `clamd.maxScanSize` (at most 2 GiB) | it also limits content clamd unpacks from a file: random bytes in a Go binary can look like a ZIP header claiming a gigabyte |
 | `MaxScanSize`, `MaxScanTime`, `MaxFiles`, `MaxRecursion` | `clamd.*` | per file including unpacked content |
+| `AlertExceedsMax`, `AlertEncrypted` | `yes` | without them clamd answers OK for a file over a limit or an encrypted archive it could not look into; with them meles lists such files as skipped |
 | `IdleTimeout`, `ReadTimeout` | from `clamd.maxScanTime` plus a minute | clamd closes a silent session while it still scans a large archive |
 
 The clients' `--clamd-timeout` follows `clamd.maxScanTime` as well.

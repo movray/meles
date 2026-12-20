@@ -3,6 +3,83 @@
 Notable changes and upgrade notes. The full list of commits is in each
 [GitHub release](https://github.com/movray/meles/releases).
 
+## v0.10.0
+
+Packages and compressed files whose content clamd does not see are
+unpacked: Debian, RPM and PHAR packages, static libraries, AppImages, and
+files compressed with zstd, lz4 or lzma. Encrypted archives and files
+meles recognises but does not unpack (UPX-packed ELF files, makeself
+archives, zip archives with zstd, xz or PPMd entries, lzop, lzip and
+`.Z` files) are reported as skipped instead of passing as clean.
+
+### Upgrade
+
+- No CRD changed. The chart sets `AlertEncrypted yes` in clamd's
+  configuration, so the clamd pods restart once on upgrade.
+- With the CLI and a clamd of your own, set `AlertEncrypted yes` in its
+  `clamd.conf` as well: without it clamd answers OK for an encrypted
+  archive it could not look into.
+- **Results change**, also for images scanned before:
+  - Images that carry such packages or compressed files could be `Clean`
+    in v0.9.0 although clamd had not seen their content. Their files are
+    now scanned one by one, so such an image can turn `Infected`. One
+    meles cannot read through (broken, cut off, over a limit) is reported
+    as skipped, so the image turns `Incomplete`.
+  - Images with encrypted archives, UPX-packed ELF files, makeself
+    archives, zip archives with entries compressed by zstd, xz or PPMd,
+    or lzop, lzip or `.Z` files turn `Incomplete`. Check those files and
+    add ignore rules for the ones you trust, by `sha256`; the new
+    signatures are listed below.
+  - With unpacking turned off (`--max-spool-size 0`,
+    `scan.spool.maxSize: "0"`), packages and compressed files are reported
+    as skipped, like images, never clean.
+- Scans do more work: static libraries and packages are scanned as a
+  whole and member by member, and archives use the spool volume
+  (`scan.spool.*`) like images. Compressed files are decompressed as a
+  stream without it.
+
+### Added
+
+- Files compressed with zstd, lz4 (also the kernel's legacy format) or
+  lzma are decompressed: a tar archive in them file by file, as
+  `/opt/pkg.tar.zst!/usr/bin/tool`, anything else as one file
+  (`/doc/notes.txt.zst!`), with the limits of unpacked images and up to
+  two levels deep. An image in such a wrapper is unpacked as an image.
+- ar archives are unpacked with a small reader of meles' own (fuzzed):
+  static libraries as `/usr/lib/libfoo.a!/foo.o`, and Debian packages
+  with the files of their control and data archives, as
+  `/pkgs/tool.deb!/data.tar.xz!/usr/bin/tool`.
+- RPM packages are unpacked: the lead and headers are skipped by their
+  length fields, the payload (gzip, xz, zstd, bzip2, lzma or none) is
+  read with the cpio reader of the initramfs, as
+  `/pkgs/tool.rpm!/usr/bin/tool`.
+- PHAR archives in the native format, such as `composer.phar`, are
+  unpacked with a reader of meles' own (fuzzed), also files compressed
+  with gzip or bzip2, as `/usr/local/bin/tool.phar!/src/Tool.php`.
+- AppImages (type 2) are unpacked: the runtime ELF is scanned as
+  `/opt/tool.AppImage!/(runtime)`, the squashfs image after it file by
+  file.
+- Archives are scanned as a whole before their members, which covers
+  what is in no member, such as the scriptlets in the header of an RPM
+  package.
+- New signatures of skipped files, for ignore rules:
+  `Heuristics.Encrypted.*` (from clamd), `meles.Unsupported.Compression`,
+  `meles.Unsupported.Archive`, `meles.Unsupported.Packed`,
+  `meles.Unsupported.SelfExtracting`, `meles.Unsupported.ZipMethod`.
+
+### Fixed
+
+- Encrypted archives (zip, 7z, rar) passed as clean: clamd answers OK for
+  them unless `AlertEncrypted` is set. They are now reported as skipped.
+- An initramfs compressed with lz4 or lzma is unpacked instead of
+  reported as skipped, and filesystem images in these wrappers are
+  recognised.
+
+### Dependencies
+
+- pierrec/lz4 is now a direct dependency (it was one of go-diskfs); no
+  new modules.
+
 ## v0.9.0
 
 EROFS images and initramfs archives are unpacked, squashfs images with

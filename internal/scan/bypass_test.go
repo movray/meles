@@ -198,29 +198,38 @@ func TestOversizedFileIncomplete(t *testing.T) {
 	}
 }
 
-// limitEngine answers like clamd with AlertExceedsMax for every file.
-type limitEngine struct{ fake.Engine }
-
-func (e *limitEngine) Open(context.Context) (engine.Session, error) { return limitSession{}, nil }
-
-type limitSession struct{}
-
-func (limitSession) Scan(context.Context, io.Reader) (string, error) {
-	return "Heuristics.Limits.Exceeded.MaxScanSize", nil
+// limitEngine answers sig for every file, like clamd with AlertExceedsMax
+// or AlertEncrypted.
+type limitEngine struct {
+	fake.Engine
+	sig string
 }
-func (limitSession) Close() error { return nil }
 
-// clamd limit alerts are skipped files, not findings.
-func TestEngineLimitIsSkipped(t *testing.T) {
+func (e *limitEngine) Open(context.Context) (engine.Session, error) { return limitSession{e.sig}, nil }
+
+type limitSession struct{ sig string }
+
+func (s limitSession) Scan(context.Context, io.Reader) (string, error) { return s.sig, nil }
+func (limitSession) Close() error                                      { return nil }
+
+// clamd limit and encryption alerts are skipped files, not findings.
+func TestEngineAlertIsSkipped(t *testing.T) {
 	reg := serve(t, map[string]any{"clean": cleanImage(t)})
-	s := &Scanner{Engine: &limitEngine{}, Concurrency: 1, Source: source.Options{Insecure: true}, Limits: extract.Limits{MaxFileSize: 1 << 20}}
-	rep, err := s.Scan(context.Background(), reg.Ref("clean"), source.PlatformFilter{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The file and the config.
-	if rep.Infected() || rep.Complete || len(rep.Skipped()) != 2 {
-		t.Errorf("Infected = %v, Complete = %v, skipped = %v; want 2 skipped files and no finding", rep.Infected(), rep.Complete, rep.Skipped())
+	for _, sig := range []string{"Heuristics.Limits.Exceeded.MaxScanSize", "Heuristics.Encrypted.Zip", "Heuristics.Encrypted.7Zip"} {
+		t.Run(sig, func(t *testing.T) {
+			s := &Scanner{Engine: &limitEngine{sig: sig}, Concurrency: 1, Source: source.Options{Insecure: true}, Limits: extract.Limits{MaxFileSize: 1 << 20}}
+			rep, err := s.Scan(context.Background(), reg.Ref("clean"), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The file and the config.
+			if rep.Infected() || rep.Complete || len(rep.Skipped()) != 2 {
+				t.Fatalf("Infected = %v, Complete = %v, skipped = %v; want 2 skipped files and no finding", rep.Infected(), rep.Complete, rep.Skipped())
+			}
+			if got := rep.Skipped()[0].Signature; got != sig {
+				t.Errorf("skipped with %q, want %q", got, sig)
+			}
+		})
 	}
 }
 

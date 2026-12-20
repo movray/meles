@@ -106,10 +106,53 @@ type layerResult struct {
 // the files were not fully scanned.
 const limitSignaturePrefix = "Heuristics.Limits.Exceeded"
 
+// encryptedSignaturePrefix marks clamd results for encrypted archives and
+// documents (with AlertEncrypted): clamd could not look into them, so their
+// content was not scanned. Without AlertEncrypted clamd answers OK.
+const encryptedSignaturePrefix = "Heuristics.Encrypted"
+
 type hit struct {
 	path, signature, sha256 string
 	// outer is the image the file was unpacked from, if any.
 	outer string
+}
+
+// zipTailMax is how many bytes from the end of a streamed zip archive are
+// kept to read its central directory.
+const zipTailMax = 4 << 20
+
+// tailBuffer keeps the last max bytes written to it, in a ring.
+type tailBuffer struct {
+	max  int
+	buf  []byte
+	pos  int // where the next byte goes
+	full bool
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.buf == nil {
+		t.buf = make([]byte, t.max)
+	}
+	if len(p) > t.max {
+		p = p[len(p)-t.max:]
+	}
+	for len(p) > 0 {
+		c := copy(t.buf[t.pos:], p)
+		p = p[c:]
+		if t.pos += c; t.pos == t.max {
+			t.pos, t.full = 0, true
+		}
+	}
+	return n, nil
+}
+
+// bytes returns the bytes kept, oldest first.
+func (t *tailBuffer) bytes() []byte {
+	if !t.full {
+		return t.buf[:t.pos]
+	}
+	return append(append([]byte(nil), t.buf[t.pos:]...), t.buf[:t.pos]...)
 }
 
 // bufferLimit is the largest file that is read into memory and queued, so
@@ -131,6 +174,17 @@ type scanJob struct {
 	// image is the format if the file is a filesystem or disk image
 	// (extract.DetectImage).
 	image string
+	// notUnpacked is the format if the file is compressed or an archive in
+	// a format clamd does not read and meles did not unpack it
+	// (extract.Compression, extract.Archive).
+	notUnpacked string
+	// skipSig and skipReason report the file as skipped once scanned:
+	// clamd cannot see its content and meles does not unpack it
+	// (extract.Unsupported).
+	skipSig, skipReason string
+	// zip is set for a zip archive, whose central directory is checked
+	// for methods clamd does not decompress (extract.ZipMethods).
+	zip bool
 	// outer is the image the file was unpacked from, if any.
 	outer string
 }
@@ -351,8 +405,14 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 	var r io.Reader
 	streamHash := sha256.New()
 	var streamed byteCounter
+	// The last bytes of a streamed zip archive hold its central directory.
+	zipTail := &tailBuffer{max: zipTailMax}
 	if j.stream != nil {
-		r = io.TeeReader(j.stream, io.MultiWriter(streamHash, &streamed))
+		w := io.MultiWriter(streamHash, &streamed)
+		if j.zip {
+			w = io.MultiWriter(streamHash, &streamed, zipTail)
+		}
+		r = io.TeeReader(j.stream, w)
 	} else {
 		r = bytes.NewReader(j.data)
 	}
@@ -418,7 +478,7 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		}
 		return fmt.Errorf("scan %s: %w", j.path, err)
 	}
-	if sig == "" && j.image == "" {
+	if sig == "" && j.image == "" && j.notUnpacked == "" && j.skipSig == "" && !j.zip {
 		return nil
 	}
 	h, err := sum()
@@ -437,12 +497,31 @@ func (s *Scanner) scanFile(ctx context.Context, sess *engine.Session, j scanJob)
 		// uncompressed, but not the files in it one by one.
 		j.res.images = append(j.res.images, extract.ImageSkipped(j.path, j.image, size(), h))
 	}
+	if j.skipSig != "" {
+		j.res.images = append(j.res.images, extract.Skipped{Path: j.path, Size: size(), Reason: j.skipReason, Signature: j.skipSig, SHA256: h})
+	}
+	if j.zip {
+		tail := j.data
+		if tail == nil {
+			tail = zipTail.bytes()
+		}
+		if reason := extract.ZipMethods(tail, size()); reason != "" {
+			j.res.images = append(j.res.images, extract.Skipped{Path: j.path, Size: size(), Reason: reason, Signature: extract.SigZipMethod, SHA256: h})
+		}
+	}
+	if j.notUnpacked != "" {
+		j.res.images = append(j.res.images, streamSkipped(j.path, j.notUnpacked, size(), h,
+			fmt.Sprintf("not unpacked (more than %d levels deep, or unpacking turned off)", maxUnpackDepth)))
+	}
 	if sig == "" {
 		return nil
 	}
-	if strings.HasPrefix(sig, limitSignaturePrefix) {
+	switch {
+	case strings.HasPrefix(sig, limitSignaturePrefix):
 		j.res.limited = append(j.res.limited, extract.Skipped{Path: j.path, Size: size(), Reason: "engine limit exceeded (" + sig + ")", Signature: sig, SHA256: h})
-	} else {
+	case strings.HasPrefix(sig, encryptedSignaturePrefix):
+		j.res.limited = append(j.res.limited, extract.Skipped{Path: j.path, Size: size(), Reason: "encrypted, its content could not be scanned (" + sig + ")", Signature: sig, SHA256: h})
+	default:
 		j.res.hits = append(j.res.hits, hit{j.path, sig, h, j.outer})
 	}
 	return nil
@@ -604,9 +683,8 @@ func (s *Scanner) queueFiles(ctx context.Context, res *layerResult, jobs chan<- 
 			// A short peek (a smaller file or a read error) is looked at
 			// as far as it goes; the error comes back when it is read.
 			head, _ := br.Peek(extract.DetectPeek)
-			job.image = extract.DetectImage(head)
-			if nest && s.unpackable(job.image) {
-				return s.unpack(ctx, res, jobs, in, f.Path, job.image, br)
+			if format := s.classify(&job, head, nest); format != "" {
+				return s.unpack(ctx, res, jobs, in, f.Path, format, br)
 			}
 			job.stream, job.done = br, make(chan error, 1)
 		} else {
@@ -616,10 +694,9 @@ func (s *Scanner) queueFiles(ctx context.Context, res *layerResult, jobs chan<- 
 			if err != nil {
 				return fmt.Errorf("read %s: %w", f.Path, err)
 			}
-			job.image = extract.DetectImage(data[:min(len(data), extract.DetectPeek)])
 			rest := io.MultiReader(bytes.NewReader(data), f.Content)
-			if nest && s.unpackable(job.image) {
-				return s.unpack(ctx, res, jobs, in, f.Path, job.image, rest)
+			if format := s.classify(&job, data[:min(len(data), extract.DetectPeek)], nest); format != "" {
+				return s.unpack(ctx, res, jobs, in, f.Path, format, rest)
 			}
 			if len(data) > bufferLimit {
 				job.stream, job.done = rest, make(chan error, 1)
@@ -641,8 +718,38 @@ func (s *Scanner) queueFiles(ctx context.Context, res *layerResult, jobs chan<- 
 	}
 }
 
-// unpackLarge is the hook of extract.WalkLarge: it unpacks a squashfs image
-// over the maximum file size, whose files may each be small enough.
+// classify looks at head, the start of the file of job, and returns the
+// format to unpack it as: an image (extract.DetectImage), a compression
+// (extract.Compression) or an archive (extract.Archive) clamd does not
+// read, if the Scanner unpacks it and
+// nest allows it. Otherwise it returns "" and marks job, so that the file
+// is reported as skipped once scanned as a whole.
+func (s *Scanner) classify(job *scanJob, head []byte, nest bool) string {
+	if job.image = extract.DetectImage(head); job.image != "" {
+		if nest && s.unpackable(job.image) {
+			return job.image
+		}
+		return ""
+	}
+	c := extract.Compression(head)
+	if c == "" {
+		c = extract.Archive(head)
+	}
+	if c != "" {
+		if nest && s.Spool != nil {
+			return c
+		}
+		job.notUnpacked = c
+		return ""
+	}
+	job.skipSig, job.skipReason = extract.Unsupported(head)
+	job.zip = extract.IsZip(head)
+	return ""
+}
+
+// unpackLarge is the hook of extract.WalkLarge: it unpacks an image or a
+// compressed file over the maximum file size, whose files may each be
+// small enough.
 func (s *Scanner) unpackLarge(ctx context.Context, res *layerResult, jobs chan<- scanJob) func(extract.File) (bool, error) {
 	if s.Spool == nil {
 		return nil
@@ -653,8 +760,8 @@ func (s *Scanner) unpackLarge(ctx context.Context, res *layerResult, jobs chan<-
 			return false, nil
 		}
 		head, _ := br.Peek(extract.DetectPeek)
-		format := extract.DetectImage(head)
-		if !s.unpackable(format) {
+		format := s.classify(&scanJob{}, head, true)
+		if format == "" {
 			return false, nil
 		}
 		return true, s.unpack(ctx, res, jobs, nil, f.Path, format, br)

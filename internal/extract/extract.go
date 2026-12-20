@@ -87,7 +87,7 @@ type Skipped struct {
 	Reason string `json:"reason"`
 	// Signature names the reason: SigMaxFileSize, SigUnsupported,
 	// SigEngineTooBig, SigTrailingData or the engine's
-	// Heuristics.Limits.Exceeded.*.
+	// Heuristics.Limits.Exceeded.* or Heuristics.Encrypted.*.
 	Signature string `json:"signature"`
 	// SHA256 of the file content, hex.
 	SHA256 string `json:"sha256,omitempty"`

@@ -1,8 +1,11 @@
 package scan
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -64,13 +67,38 @@ func fsKind(format string) string {
 
 func isDisk(format string) bool { return format == "GPT disk" || format == "MBR disk" }
 
+func isAppImage(format string) bool { return format == "AppImage" }
+
+// isCompressed reports whether format is a compression of
+// extract.Compression.
+func isCompressed(format string) bool { return format == "zstd" || format == "lz4" || format == "lzma" }
+
+// isArchive reports whether format is an archive of extract.Archive. An
+// archive goes through the spool like an image: clamd scans it as a whole
+// too, which covers what is in no member (the scripts in the header of an
+// RPM package, symbol tables), then its members are queued.
+func isArchive(format string) bool {
+	return format == "ar" || format == "deb" || format == "rpm" || format == "phar"
+}
+
+// streamSkipped is the entry for the file at p of a stream format that
+// was not unpacked, or not completely, for reason.
+func streamSkipped(p, format string, size int64, sum, reason string) extract.Skipped {
+	if isCompressed(format) {
+		return extract.Skipped{Path: p, Size: size, Signature: extract.SigCompression, SHA256: sum,
+			Reason: fmt.Sprintf("%s-compressed file %s: its content was not scanned completely", format, reason)}
+	}
+	return extract.Skipped{Path: p, Size: size, Signature: extract.SigArchive, SHA256: sum,
+		Reason: fmt.Sprintf("%s archive %s: its members were not scanned completely", format, reason)}
+}
+
 // isCpio reports whether format is a cpio archive, such as an initramfs,
 // also in a wrapper.
 func isCpio(format string) bool { return format == "cpio" || strings.HasPrefix(format, "cpio in ") }
 
 // unpackable reports whether a file of format image is unpacked.
 func (s *Scanner) unpackable(image string) bool {
-	return s.Spool != nil && (fsKind(image) != "" || isDisk(image) || isCpio(image))
+	return s.Spool != nil && (fsKind(image) != "" || isDisk(image) || isCpio(image) || isAppImage(image))
 }
 
 // errUnpack wraps an error of the image itself (corrupt, unsupported, over
@@ -95,6 +123,9 @@ const maxUnpackDepth = 2
 // spool, or cannot be read, is reported as skipped; if it is not larger
 // than the maximum file size, its raw bytes are scanned too.
 func (s *Scanner) unpack(ctx context.Context, res *layerResult, jobs chan<- scanJob, parent *imageWalk, p, format string, r io.Reader) error {
+	if isCompressed(format) {
+		return s.unpackStream(ctx, res, jobs, parent, p, format, r)
+	}
 	h := sha256.New()
 	cr := &countReader{r: io.TeeReader(r, h)}
 	f, err := s.Spool.Copy(cr)
@@ -127,12 +158,250 @@ func (s *Scanner) unpack(ctx context.Context, res *layerResult, jobs chan<- scan
 	if !errors.As(err, &ue) {
 		return err
 	}
+	if isArchive(format) {
+		// Its raw bytes were scanned before its members.
+		res.mu.Lock()
+		res.images = append(res.images, streamSkipped(p, format, f.Size(), sum, fmt.Sprintf("could not be unpacked (%v)", ue.err)))
+		res.mu.Unlock()
+		return nil
+	}
 	res.mu.Lock()
 	res.images = append(res.images, extract.Skipped{Path: p, Size: f.Size(),
 		Reason:    fmt.Sprintf("%s image could not be unpacked (%v): scanned only as a whole, not file by file", format, ue.err),
 		Signature: extract.SigFilesystemImage, SHA256: sum})
 	res.mu.Unlock()
 	return w.queueRaw(p, 0, f.Size())
+}
+
+// unpackStream unpacks the file at p (format as of extract.Compression or
+// extract.Archive) from r as a stream and queues its content: the members
+// of an archive, the files of a compressed tar archive one by one as
+// p!/path, other compressed content as one file p!, which may be an image
+// or compressed again (up to maxUnpackDepth).
+// It reads r to the end. A file that cannot be decompressed or read
+// through (broken, over a limit) is reported as skipped; what was queued
+// before is scanned. Its compressed bytes are not scanned: clamd cannot
+// read them either.
+func (s *Scanner) unpackStream(ctx context.Context, res *layerResult, jobs chan<- scanJob, parent *imageWalk, p, format string, r io.Reader) error {
+	h := sha256.New()
+	cr := &countReader{r: io.TeeReader(r, h)}
+	w := &imageWalk{s: s, ctx: ctx, res: res, jobs: jobs, outer: p, depth: 1, shared: &unpackShared{layerPath: p}}
+	if parent != nil {
+		w.depth, w.shared = parent.depth+1, parent.shared
+	}
+	err := w.walkStream(format, cr)
+	var ue *errUnpack
+	if err != nil && !errors.As(err, &ue) {
+		return err
+	}
+	// The rest, for the hash and so that the layer is read to its end.
+	if _, rerr := io.Copy(io.Discard, cr); rerr != nil {
+		return fmt.Errorf("read %s: %w", p, rerr)
+	}
+	if ue == nil {
+		return nil
+	}
+	res.mu.Lock()
+	res.images = append(res.images, streamSkipped(p, format, cr.n, hex.EncodeToString(h.Sum(nil)), fmt.Sprintf("could not be unpacked (%v)", ue.err)))
+	res.mu.Unlock()
+	return nil
+}
+
+// walkStream queues the content of r, a file of format (isCompressed or
+// isArchive):
+// decompressed, the files of the tar archive in it or its content as one
+// file; the members of an ar archive. Errors of the content are returned
+// as *errUnpack, also a panic of a reader.
+func (w *imageWalk) walkStream(format string, r io.Reader) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = &errUnpack{fmt.Errorf("%s reader failed: %v", format, rec)}
+		}
+	}()
+	switch format {
+	case "ar", "deb":
+		return w.walkAr(format == "deb", r)
+	case "rpm":
+		return w.walkRpm(r)
+	case "phar":
+		return w.walkPhar(r)
+	}
+	name, dr := extract.Decompress(bufio.NewReader(r))
+	if dr == nil || name != format {
+		return &errUnpack{fmt.Errorf("no %s stream", format)}
+	}
+	br := bufio.NewReaderSize(&safeReader{r: dr, name: w.outer}, extract.DetectPeek)
+	prefix := w.outer + innerSep
+	if extract.StartsWithTar(br) {
+		return w.walkTar(prefix, br)
+	}
+	// One file of unknown size: extract.Blob enforces the maximum file size
+	// and bounds the decompressed bytes.
+	s := w.s
+	inner := s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	lim := extract.Limits{MaxFileSize: s.Limits.MaxFileSize, MaxLayerSize: s.Limits.MaxLayerSize}
+	meta, err := extract.Blob(br, prefix, lim, func(f extract.File) error {
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		w.res.mu.Lock()
+		w.res.unpacked++
+		w.res.mu.Unlock()
+		f.Outer = w.shared.layerPath
+		// Over a limit, the content fails as *errUnpack, so that the
+		// worker streaming it goes on.
+		f.Content = &safeReader{r: f.Content, name: w.outer}
+		queued = inner(f)
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	w.shared.expanded += meta.Bytes
+	w.addSkipped("", meta.Skipped)
+	return nil
+}
+
+// contentErr returns err of a reader of the content: unchanged if it is
+// queued, the last error of the callbacks (an error of the scan, or
+// *errUnpack of a limit), else as *errUnpack.
+func (w *imageWalk) contentErr(err, queued error) error {
+	var ue *errUnpack
+	switch {
+	case err == queued, errors.As(err, &ue):
+		return err
+	case w.ctx.Err() != nil:
+		return w.ctx.Err()
+	}
+	return &errUnpack{err}
+}
+
+// addSkipped adds the files a reader of extract skipped (over the maximum
+// file size, unsupported tar entries, data after an archive), with their
+// path below prefix if it is not empty.
+func (w *imageWalk) addSkipped(prefix string, skipped []extract.Skipped) {
+	w.res.mu.Lock()
+	defer w.res.mu.Unlock()
+	for _, sk := range skipped {
+		sk.Path = prefix + sk.Path
+		w.res.limited = append(w.res.limited, sk)
+	}
+}
+
+// walkTar queues the files of the tar archive br as prefix/path.
+func (w *imageWalk) walkTar(prefix string, br *bufio.Reader) error {
+	s := w.s
+	inner := s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	lim := extract.Limits{MaxFileSize: s.Limits.MaxFileSize, MaxLayerSize: s.Limits.MaxLayerSize, MaxFiles: s.Limits.MaxFiles}
+	meta, err := extract.Walk(br, lim, func(f extract.File) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		queued = w.queueFile(inner, prefix, f.Path, f.Size, f.Content)
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	w.addSkipped(prefix, meta.Skipped)
+	return nil
+}
+
+// walkRpm queues the regular files of the payload of an RPM package
+// (extract.WalkRpm) as p!/path.
+func (w *imageWalk) walkRpm(r io.Reader) error {
+	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	// --max-layer-size also bounds what is decompressed and not scanned.
+	err := extract.WalkRpm(r, w.s.Limits.MaxLayerSize, func(e extract.CpioEntry) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		if e.Regular {
+			queued = w.queueFile(inner, w.outer+innerSep, e.Name, e.Size, e.Content)
+		}
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	return nil
+}
+
+// walkPhar queues the files of a PHAR archive (extract.WalkPhar) as
+// p!/path.
+func (w *imageWalk) walkPhar(r io.Reader) error {
+	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
+	var queued error
+	err := extract.WalkPhar(r, w.s.Limits.MaxLayerSize, func(e extract.Member) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		queued = w.queueFile(inner, w.outer+innerSep, e.Name, e.Size, e.Content)
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	return nil
+}
+
+// isDebTar reports whether name is the control or data archive of a
+// Debian package, such as data.tar.xz.
+func isDebTar(name string) bool {
+	return strings.HasPrefix(name, "data.tar") || strings.HasPrefix(name, "control.tar")
+}
+
+// walkAr queues the members of the ar archive r as p!/name (extract.WalkAr).
+// In a Debian package, the control and data archives are decompressed
+// and their files queued one by one as p!/data.tar.xz!/path.
+func (w *imageWalk) walkAr(deb bool, r io.Reader) error {
+	inner := w.s.queueFiles(w.ctx, w.res, w.jobs, w)
+	prefix := w.outer + innerSep
+	var queued error
+	err := extract.WalkAr(r, func(e extract.Member) error {
+		if queued = w.ctx.Err(); queued != nil {
+			return queued
+		}
+		if queued = w.countEntry(); queued != nil {
+			return queued
+		}
+		if deb && isDebTar(e.Name) {
+			queued = w.walkDebTar(prefix+"/"+e.Name+innerSep, e.Content)
+		} else {
+			queued = w.queueFile(inner, prefix, e.Name, e.Size, e.Content)
+		}
+		return queued
+	})
+	if err != nil {
+		return w.contentErr(err, queued)
+	}
+	return nil
+}
+
+// walkDebTar queues the files of a control or data archive of a Debian
+// package, compressed with gzip, xz, zstd, bzip2, lzma or not at all, as
+// prefix/path.
+func (w *imageWalk) walkDebTar(prefix string, r io.Reader) error {
+	br := bufio.NewReaderSize(&safeReader{r: r, name: prefix}, extract.DetectPeek)
+	if _, dr := extract.Decompress(br); dr != nil {
+		br = bufio.NewReaderSize(&safeReader{r: dr, name: prefix}, extract.DetectPeek)
+	}
+	if !extract.StartsWithTar(br) {
+		return &errUnpack{fmt.Errorf("%s is no tar archive", strings.TrimSuffix(prefix, innerSep))}
+	}
+	return w.walkTar(prefix, br)
 }
 
 // imageWalk queues the files of one image in the spool.
@@ -174,6 +443,15 @@ func (w *imageWalk) walk(format string) (err error) {
 	if isCpio(format) {
 		return w.walkCpio()
 	}
+	if isAppImage(format) {
+		return w.walkAppImage()
+	}
+	if isArchive(format) {
+		if err := w.queueRaw(w.outer, 0, w.f.Size()); err != nil {
+			return err
+		}
+		return w.walkStream(format, io.NewSectionReader(w.f, 0, w.f.Size()))
+	}
 	return w.walkFS(fsKind(format), w.f.Size(), 0, w.outer+innerSep)
 }
 
@@ -200,6 +478,70 @@ func (w *imageWalk) walkCpio() error {
 		return &errUnpack{err}
 	}
 	return err
+}
+
+// appImageRuntime names the runtime ELF of an AppImage, as in
+// /opt/tool.AppImage!/(runtime).
+const appImageRuntime = "/(runtime)"
+
+// walkAppImage queues the runtime ELF of an AppImage as one file and the
+// files of the squashfs image after it as p!/path. The image starts where
+// the ELF ends, as the AppImage runtime computes it: after its section
+// header table, its last section or its last segment.
+func (w *imageWalk) walkAppImage() error {
+	size := w.f.Size()
+	ef, err := elf.NewFile(w.f)
+	if err != nil {
+		return &errUnpack{fmt.Errorf("runtime: %w", err)}
+	}
+	defer ef.Close()
+	end, err := elfEnd(ef, w.f)
+	if err != nil {
+		return &errUnpack{err}
+	}
+	if end <= 0 || end >= size {
+		return &errUnpack{fmt.Errorf("no squashfs image after the runtime of %d bytes", end)}
+	}
+	magic := make([]byte, 4)
+	if _, err := w.f.ReadAt(magic, end); err != nil || (string(magic) != "hsqs" && string(magic) != "sqsh") {
+		return &errUnpack{fmt.Errorf("no squashfs image at offset %d", end)}
+	}
+	if err := w.queueRaw(w.outer+innerSep+appImageRuntime, 0, end); err != nil {
+		return err
+	}
+	return w.walkFS("squashfs", size-end, end, w.outer+innerSep)
+}
+
+// elfEnd returns the offset after the last byte of the ELF file ef in r:
+// its section header table, a section or a segment, whichever ends last.
+func elfEnd(ef *elf.File, r io.ReaderAt) (int64, error) {
+	var shoff, shentsize, shnum int64
+	switch ef.Class {
+	case elf.ELFCLASS64:
+		var h elf.Header64
+		if err := binary.Read(io.NewSectionReader(r, 0, int64(binary.Size(h))), ef.ByteOrder, &h); err != nil {
+			return 0, fmt.Errorf("runtime header: %w", err)
+		}
+		shoff, shentsize, shnum = int64(h.Shoff), int64(h.Shentsize), int64(h.Shnum)
+	case elf.ELFCLASS32:
+		var h elf.Header32
+		if err := binary.Read(io.NewSectionReader(r, 0, int64(binary.Size(h))), ef.ByteOrder, &h); err != nil {
+			return 0, fmt.Errorf("runtime header: %w", err)
+		}
+		shoff, shentsize, shnum = int64(h.Shoff), int64(h.Shentsize), int64(h.Shnum)
+	default:
+		return 0, fmt.Errorf("runtime of ELF class %v", ef.Class)
+	}
+	end := shoff + shentsize*shnum
+	for _, s := range ef.Sections {
+		if s.Type != elf.SHT_NOBITS {
+			end = max(end, int64(s.Offset+s.FileSize))
+		}
+	}
+	for _, p := range ef.Progs {
+		end = max(end, int64(p.Off+p.Filesz))
+	}
+	return end, nil
 }
 
 // walkDisk queues the files of each partition's filesystem as pN/path.

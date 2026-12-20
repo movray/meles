@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
@@ -371,5 +372,199 @@ func TestRealClamdEROFS(t *testing.T) {
 	f := rep.Findings()
 	if len(f) != 1 || f[0].Path != "/vm/rootfs.erofs!/etc/eicar.com" || !strings.Contains(strings.ToUpper(f[0].Signature), "EICAR") || !rep.Complete {
 		t.Errorf("findings = %+v, skipped = %+v, complete = %v", f, rep.Skipped(), rep.Complete)
+	}
+}
+
+// An encrypted archive is skipped, not clean: clamd cannot look into it
+// and answers Heuristics.Encrypted.Zip with AlertEncrypted (set by the
+// chart and hack/ci/mini-clamd.sh).
+func TestRealClamdEncryptedZip(t *testing.T) {
+	c := realClamd(t)
+	// A stored entry with the encryption flag set: clamd goes by the flag,
+	// the content needs no real encryption.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "secret.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(strings.Repeat("meles ", 100)))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := buf.Bytes()
+	// General purpose flag bit 0 in the local header (offset 6) and the
+	// central directory header (offset 8).
+	b[6] |= 1
+	cd := bytes.Index(b, []byte("PK\x01\x02"))
+	b[cd+8] |= 1
+
+	reg, err := testimage.Serve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	img, err := testimage.Build([]testimage.Layer{{CreatedBy: "COPY secret.zip /", Files: map[string]string{"/secret.zip": string(b)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Push("enc", img); err != nil {
+		t.Fatal(err)
+	}
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 1, Source: source.Options{Insecure: true}}
+	rep, err := s.Scan(context.Background(), reg.Ref("enc"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := rep.Skipped()
+	if rep.Infected() || rep.Complete || len(sk) != 1 || sk[0].Path != "/secret.zip" || sk[0].Signature != "Heuristics.Encrypted.Zip" {
+		t.Errorf("infected = %v, complete = %v, skipped = %+v; want /secret.zip skipped as Heuristics.Encrypted.Zip", rep.Infected(), rep.Complete, sk)
+	}
+}
+
+// TestRealClamdCompressed scans EICAR in files compressed with zstd, lz4
+// and lzma, which clamd does not decompress: its hash signature only
+// matches the file meles unpacked.
+func TestRealClamdCompressed(t *testing.T) {
+	c := realClamd(t)
+	eicar := testimage.EICAR()
+	archive := tarOf(t, "usr/bin/eicar.com", eicar, "etc/padding", strings.Repeat("meles ", 10000))
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/opt/pkg.tar.zst": string(zstdOf(t, archive)),
+		"/opt/pkg.tar.lz4": string(lz4Of(t, archive, true)),
+		"/opt/eicar.lzma":  string(lzmaOf(t, []byte(eicar))),
+		"/opt/README.zst":  string(zstdOf(t, []byte(strings.Repeat("clean text ", 1000)))),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	for _, tt := range []struct {
+		name  string
+		spool *spool.Spool
+		want  string
+	}{
+		// clamd alone: nothing found, but the report says it is incomplete.
+		{"unpacking off", nil, ""},
+		{"unpacked", spool.New(t.TempDir(), 64<<20), "/opt/eicar.lzma! /opt/pkg.tar.lz4!/usr/bin/eicar.com /opt/pkg.tar.zst!/usr/bin/eicar.com"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: tt.spool}
+			rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, f := range rep.Findings() {
+				if !strings.Contains(strings.ToUpper(f.Signature), "EICAR") {
+					t.Errorf("finding %+v", f)
+				}
+				got = append(got, f.Path)
+			}
+			sort.Strings(got)
+			if strings.Join(got, " ") != tt.want {
+				t.Errorf("findings = %v, want %s", got, tt.want)
+			}
+			if tt.spool == nil && (rep.Complete || len(rep.Skipped()) != 4) {
+				t.Errorf("skipped = %+v, complete = %v; want all 4 compressed files skipped", rep.Skipped(), rep.Complete)
+			}
+			if tt.spool != nil && !rep.Complete {
+				t.Errorf("skipped = %+v, want complete", rep.Skipped())
+			}
+		})
+	}
+}
+
+// TestRealClamdAr scans EICAR in the data archive of a Debian package and
+// in a member of a static library: clamd opens neither.
+func TestRealClamdAr(t *testing.T) {
+	c := realClamd(t)
+	eicar := testimage.EICAR()
+	data := tarOf(t, "./usr/bin/eicar.com", eicar, "./etc/padding", strings.Repeat("meles ", 10000))
+	deb := arOf("debian-binary", "2.0\n", "control.tar.gz", string(gzipOf(t, tarOf(t, "./control", "Package: tool\n"))), "data.tar.xz", string(xzCompress(t, data)))
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/pkgs/tool.deb":     deb,
+		"/usr/lib/libtool.a": arOf("tool.o/", strings.Repeat("o", 1001), "eicar.o/", eicar),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range rep.Findings() {
+		got = append(got, f.Path)
+	}
+	sort.Strings(got)
+	if want := "/pkgs/tool.deb!/data.tar.xz!/usr/bin/eicar.com /usr/lib/libtool.a!/eicar.o"; strings.Join(got, " ") != want || !rep.Complete {
+		t.Errorf("findings = %v, skipped = %+v; want %s", got, rep.Skipped(), want)
+	}
+}
+
+// TestRealClamdRpm scans EICAR in the payload of an RPM package, which
+// clamd does not open.
+func TestRealClamdRpm(t *testing.T) {
+	c := realClamd(t)
+	payload := testimage.Cpio(map[string]string{"/usr/bin/eicar.com": testimage.EICAR(), "/etc/padding": strings.Repeat("meles ", 10000)})
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{"/pkgs/tool.rpm": rpmOf(xzCompress(t, payload))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/pkgs/tool.rpm!/usr/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
+	}
+}
+
+// TestRealClamdPhar scans EICAR in a compressed file of a PHAR archive,
+// which clamd does not open.
+func TestRealClamdPhar(t *testing.T) {
+	c := realClamd(t)
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{
+		"/usr/local/bin/tool.phar": pharOf(t, "src/Tool.php", "<?php class Tool {}", "bin/eicar.com", testimage.EICAR()),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/usr/local/bin/tool.phar!/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
+	}
+}
+
+// TestRealClamdAppImage scans EICAR in the squashfs image of an AppImage,
+// which clamd does not read.
+func TestRealClamdAppImage(t *testing.T) {
+	c := realClamd(t)
+	sq := squashfsImage(t, map[string]string{"/usr/bin/eicar.com": testimage.EICAR(), "/AppRun": strings.Repeat("#!/bin/sh\n", 1000)})
+	img, err := testimage.Build([]testimage.Layer{{Files: map[string]string{"/opt/tool.AppImage": string(appImageRuntimeELF()) + sq}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := serve(t, map[string]any{"img": img})
+	s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Source: source.Options{Insecure: true}, Spool: spool.New(t.TempDir(), 64<<20)}
+	rep, err := s.Scan(context.Background(), reg.Ref("img"), source.PlatformFilter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Findings()
+	if len(f) != 1 || f[0].Path != "/opt/tool.AppImage!/usr/bin/eicar.com" || !rep.Complete {
+		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
 	}
 }
