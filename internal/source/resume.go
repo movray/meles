@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,12 @@ const maxResumeFailures = 3
 // during a long scan: the token of a registry after minutes, the signed URL
 // of a CDN within an hour. A rejected request then goes back to the
 // registry with a new token, see renew.
+//
+// A response without Content-Length is resumed as well: a pull-through
+// cache such as Harbor's proxy cache streams a blob it does not hold yet
+// from the upstream registry without one. Its size is then taken from the
+// answer to a HEAD request, or else from the Content-Range of the first
+// resumed response.
 type resumingTransport struct {
 	inner http.RoundTripper
 	log   *slog.Logger
@@ -53,7 +60,7 @@ func newResumingTransport(inner http.RoundTripper, log *slog.Logger) *resumingTr
 func (t *resumingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	res, err := t.inner.RoundTrip(req)
 	if err != nil || req.Method != http.MethodGet || req.Header.Get("Range") != "" ||
-		res.StatusCode != http.StatusOK || res.ContentLength <= 0 {
+		res.StatusCode != http.StatusOK || res.ContentLength == 0 {
 		return res, err
 	}
 	res.Body = &resumingBody{t: t, req: req, body: res.Body, size: res.ContentLength}
@@ -64,6 +71,7 @@ type resumingBody struct {
 	t    *resumingTransport
 	req  *http.Request
 	body io.ReadCloser
+	// size is the length of the whole body, -1 while it is unknown.
 	size int64
 	off  int64
 	// broken is the error that ended the current body; the next Read
@@ -87,7 +95,10 @@ func (b *resumingBody) Read(p []byte) (int, error) {
 		switch {
 		case err == nil:
 			return n, nil
-		case errors.Is(err, io.EOF) && b.off >= b.size:
+		case errors.Is(err, io.EOF) && (b.size < 0 || b.off >= b.size):
+			// Without a known size a clean end is taken as the end; a
+			// short blob still fails go-containerregistry's size and
+			// digest checks.
 			return n, io.EOF
 		case errors.Is(err, io.EOF):
 			err = io.ErrUnexpectedEOF
@@ -136,9 +147,16 @@ func (b *resumingBody) resume() error {
 // reopen requests the body from b.off. A server that ignores the Range
 // header sends it whole; the bytes already read are skipped.
 func (b *resumingBody) reopen(ctx context.Context) (io.ReadCloser, error) {
+	if b.size < 0 {
+		b.size = b.headSize(ctx)
+	}
 	req := b.req.Clone(ctx)
-	// With an explicit end: some registries reject "bytes=N-".
+	// With an explicit end where the size is known: some registries reject
+	// "bytes=N-", the size is then asked for first with HEAD.
 	byteRange := fmt.Sprintf("bytes=%d-%d", b.off, b.size-1)
+	if b.size < 0 {
+		byteRange = fmt.Sprintf("bytes=%d-", b.off)
+	}
 	req.Header.Set("Range", byteRange)
 	res, err := b.t.inner.RoundTrip(req)
 	if err != nil {
@@ -154,13 +172,26 @@ func (b *resumingBody) reopen(ctx context.Context) (io.ReadCloser, error) {
 	}
 	switch res.StatusCode {
 	case http.StatusPartialContent:
-		if want := fmt.Sprintf("bytes %d-%d/", b.off, b.size-1); !strings.HasPrefix(res.Header.Get("Content-Range"), want) {
+		cr := res.Header.Get("Content-Range")
+		if b.size < 0 {
+			size, ok := contentRangeSize(cr, b.off)
+			if !ok {
+				res.Body.Close()
+				return nil, fmt.Errorf("unexpected Content-Range %q", cr)
+			}
+			b.size = size
+			return res.Body, nil
+		}
+		if want := fmt.Sprintf("bytes %d-%d/", b.off, b.size-1); !strings.HasPrefix(cr, want) {
 			res.Body.Close()
-			return nil, fmt.Errorf("unexpected Content-Range %q", res.Header.Get("Content-Range"))
+			return nil, fmt.Errorf("unexpected Content-Range %q", cr)
 		}
 		return res.Body, nil
 	case http.StatusOK:
-		if res.ContentLength != b.size {
+		if b.size < 0 && res.ContentLength > 0 {
+			b.size = res.ContentLength
+		}
+		if b.size >= 0 && res.ContentLength != b.size {
 			res.Body.Close()
 			return nil, fmt.Errorf("size changed from %d to %d", b.size, res.ContentLength)
 		}
@@ -175,6 +206,44 @@ func (b *resumingBody) reopen(ctx context.Context) (io.ReadCloser, error) {
 }
 
 func (b *resumingBody) Close() error { return b.body.Close() }
+
+// headSize asks for the length of the body with a HEAD request, -1 if it
+// does not tell it. A signed CDN URL may refuse HEAD; the resume then asks
+// for an open-ended range.
+func (b *resumingBody) headSize(ctx context.Context) int64 {
+	req := b.req.Clone(ctx)
+	req.Method = http.MethodHead
+	res, err := b.t.inner.RoundTrip(req)
+	if err != nil {
+		return -1
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.ContentLength <= 0 || res.ContentLength <= b.off {
+		return -1
+	}
+	return res.ContentLength
+}
+
+// contentRangeSize returns the complete length from a Content-Range
+// "bytes off-last/size" that starts at off and runs to the end; a size of
+// "*" or a range that ends early is refused.
+func contentRangeSize(cr string, off int64) (int64, bool) {
+	rng, total, ok := strings.Cut(strings.TrimPrefix(cr, "bytes "), "/")
+	if !ok || !strings.HasPrefix(cr, "bytes ") {
+		return 0, false
+	}
+	first, last, ok := strings.Cut(rng, "-")
+	if !ok {
+		return 0, false
+	}
+	f, err1 := strconv.ParseInt(first, 10, 64)
+	l, err2 := strconv.ParseInt(last, 10, 64)
+	size, err3 := strconv.ParseInt(total, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || f != off || l != size-1 || size <= off {
+		return 0, false
+	}
+	return size, true
+}
 
 // origin returns the URL of the request at the start of req's redirects:
 // the one at the registry.
