@@ -75,41 +75,72 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 func TestResumingTransport(t *testing.T) {
 	content := randomBytes(3 << 20)
 	tests := []struct {
-		name    string
-		http2   bool
-		ranges  bool
-		abort   *abortAfter
-		wantErr bool
+		name   string
+		http2  bool
+		ranges bool
+		// noLength leaves out Content-Length on full responses, as a
+		// pull-through cache streaming a blob it does not hold yet.
+		noLength bool
+		// headLength answers HEAD with the Content-Length.
+		headLength bool
+		abort      *abortAfter
+		wantErr    bool
 	}{
-		{"complete", false, true, &abortAfter{}, false},
-		{"HTTP/1.1, breaks once", false, true, &abortAfter{cut: 1 << 20, breaks: 1}, false},
-		{"HTTP/2, breaks three times", true, true, &abortAfter{cut: 700 << 10, breaks: 3}, false},
-		{"server ignores Range", true, false, &abortAfter{cut: 1 << 20, breaks: 2}, false},
-		{"no progress after the break", false, true, &abortAfter{cut: 1 << 20, breaks: 100, zeroAfterFirst: true}, true},
+		{"complete", false, true, false, false, &abortAfter{}, false},
+		{"HTTP/1.1, breaks once", false, true, false, false, &abortAfter{cut: 1 << 20, breaks: 1}, false},
+		{"HTTP/2, breaks three times", true, true, false, false, &abortAfter{cut: 700 << 10, breaks: 3}, false},
+		{"server ignores Range", true, false, false, false, &abortAfter{cut: 1 << 20, breaks: 2}, false},
+		{"no progress after the break", false, true, false, false, &abortAfter{cut: 1 << 20, breaks: 100, zeroAfterFirst: true}, true},
+		{"no length, complete", true, true, true, false, &abortAfter{}, false},
+		{"no length, HTTP/1.1, breaks once", false, true, true, false, &abortAfter{cut: 1 << 20, breaks: 1}, false},
+		{"no length, HTTP/2, breaks three times", true, true, true, false, &abortAfter{cut: 700 << 10, breaks: 3}, false},
+		{"no length, server ignores Range", true, false, true, false, &abortAfter{cut: 1 << 20, breaks: 2}, false},
+		{"no length, no progress after the break", true, true, true, false, &abortAfter{cut: 1 << 20, breaks: 100, zeroAfterFirst: true}, true},
+		{"no length, HEAD tells the size", true, true, true, true, &abortAfter{cut: 700 << 10, breaks: 2}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			abort := tt.abort
 			var requests atomic.Int32
+			var sizeSent atomic.Bool
 			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					if tt.headLength {
+						sizeSent.Store(true)
+						w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+					} else {
+						w.Header().Set("Content-Length", "0")
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					}
+					return
+				}
 				requests.Add(1)
 				body := content
 				status := http.StatusOK
 				if rg := r.Header.Get("Range"); tt.ranges && rg != "" {
 					from, to, _ := strings.Cut(strings.TrimPrefix(rg, "bytes="), "-")
 					off, err := strconv.ParseInt(from, 10, 64)
-					if err != nil || to != strconv.Itoa(len(content)-1) {
+					// A body of unknown length is resumed open-ended
+					// until HEAD or a Content-Range told its size.
+					wantTo := strconv.Itoa(len(content) - 1)
+					if tt.noLength && !sizeSent.Load() {
+						wantTo = ""
+					}
+					if err != nil || to != wantTo {
 						http.Error(w, "bad range", http.StatusBadRequest)
 						return
 					}
 					body, status = content[off:], http.StatusPartialContent
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, len(content)-1, len(content)))
+					sizeSent.Store(true)
 				}
 				limit := abort.limit()
 				if limit == 0 {
 					panic(http.ErrAbortHandler)
 				}
-				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				if !tt.noLength || status == http.StatusPartialContent {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				}
 				w.WriteHeader(status)
 				lw := &limitedWriter{ResponseWriter: w, limit: limit}
 				io.Copy(lw, bytes.NewReader(body))
@@ -129,6 +160,9 @@ func TestResumingTransport(t *testing.T) {
 			}
 			if tt.http2 && res.ProtoMajor != 2 {
 				t.Fatalf("protocol %s, want HTTP/2", res.Proto)
+			}
+			if tt.noLength && res.ContentLength != -1 {
+				t.Fatalf("Content-Length %d, want none", res.ContentLength)
 			}
 			got, err := io.ReadAll(res.Body)
 			res.Body.Close()
@@ -154,15 +188,52 @@ func TestResumingTransport(t *testing.T) {
 	}
 }
 
+func TestContentRangeSize(t *testing.T) {
+	tests := []struct {
+		cr     string
+		off    int64
+		want   int64
+		wantOK bool
+	}{
+		{"bytes 100-999/1000", 100, 1000, true},
+		{"bytes 0-0/1", 0, 1, true},
+		{"bytes 100-499/1000", 100, 0, false}, // ends early
+		{"bytes 200-999/1000", 100, 0, false}, // other start
+		{"bytes 100-999/*", 100, 0, false},
+		{"bytes */1000", 100, 0, false},
+		{"100-999/1000", 100, 0, false},
+		{"", 100, 0, false},
+	}
+	for _, tt := range tests {
+		got, ok := contentRangeSize(tt.cr, tt.off)
+		if ok != tt.wantOK || got != tt.want {
+			t.Errorf("contentRangeSize(%q, %d) = %d, %v, want %d, %v", tt.cr, tt.off, got, ok, tt.want, tt.wantOK)
+		}
+	}
+}
+
 // A layer whose blob download breaks off is read completely, and
 // go-containerregistry's digest checks still pass.
 func TestFetchResumesLayer(t *testing.T) {
+	for _, noLength := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noLength=%v", noLength), func(t *testing.T) { testFetchResumesLayer(t, noLength) })
+	}
+}
+
+// testFetchResumesLayer breaks off the layer download once; with noLength
+// that response carries no Content-Length, as from a pull-through cache that
+// streams a blob it does not hold yet.
+func testFetchResumesLayer(t *testing.T, noLength bool) {
 	reg := registry.New()
 	var blobGets atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") && blobGets.Add(1) == 2 {
 			// The first blob is the config, the second the layer.
-			reg.ServeHTTP(&limitedWriter{ResponseWriter: w, limit: 300 << 10}, r)
+			var rw http.ResponseWriter = w
+			if noLength {
+				rw = &noLengthWriter{w}
+			}
+			reg.ServeHTTP(&limitedWriter{ResponseWriter: rw, limit: 300 << 10}, r)
 			return
 		}
 		reg.ServeHTTP(w, r)
@@ -205,6 +276,22 @@ func TestFetchResumesLayer(t *testing.T) {
 	}
 	if blobGets.Load() < 3 {
 		t.Errorf("%d blob requests: the download did not break off", blobGets.Load())
+	}
+}
+
+// noLengthWriter drops the Content-Length of a full response.
+type noLengthWriter struct{ http.ResponseWriter }
+
+func (w *noLengthWriter) WriteHeader(code int) {
+	if code == http.StatusOK {
+		w.Header().Del("Content-Length")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noLengthWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }
 

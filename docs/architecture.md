@@ -244,8 +244,12 @@ Tokens and signed CDN URLs expire during a long scan, Docker Hub's after 5
 minutes and within an hour. If a resume is rejected with 401 or 403, meles asks
 the registry again with a new token and follows its redirect to a new URL. A
 server that ignores `Range` sends the blob whole and the bytes already read
-are skipped. Three attempts in a row without new bytes end the scan with
-the original error. Rejected: spooling layers to disk (needs space up to
+are skipped. A pull-through cache such as Harbor's proxy cache streams a
+blob it does not hold yet from the upstream registry without
+`Content-Length`; such a body is resumed as well, with the size from a
+`HEAD` request or, where `HEAD` is refused (signed CDN URLs), with an open
+range and the size from the answer's `Content-Range`. Three attempts in a
+row without new bytes end the scan with the original error. Rejected: spooling layers to disk (needs space up to
 the layer size everywhere) and raising proxy timeouts (only fixes one
 cluster).
 
