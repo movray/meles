@@ -104,8 +104,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Latest patch release of the Go version in go.mod: go-version-file
-          # would pick exactly 1.26.0 and ship its fixed vulnerabilities.
-          go-version: "1.26.x"
+          # would pick exactly 1.27.0 and ship its fixed vulnerabilities.
+          go-version: "1.27.x"
           check-latest: true
           # No cache in the release job: a poisoned cache would end up in
           # the published artifacts.

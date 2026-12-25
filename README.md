@@ -473,7 +473,7 @@ has no shell, so the job installs meles into a Go image:
 
 ```yaml
 malware-scan:
-  image: golang:1.26
+  image: golang:1.27
   services:
     - name: clamav/clamav:1.4
       alias: clamd
