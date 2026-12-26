@@ -68,13 +68,18 @@ const (
 	SigTrailingData = "meles.Unsupported.TrailingData"
 )
 
-// TrailingDataPath stands for the data after the end of a tar archive, which
-// is no file and has no path of its own.
+// TrailingDataPath stands for the data after the end of a tar archive or of
+// the compressed stream around it, which is no file and has no path of its
+// own.
 const TrailingDataPath = "/(data after the end of the archive)"
 
 // BlobPath stands for the content of a layer that is no archive, which has
 // no path of its own.
 const BlobPath = "/(layer content)"
+
+// FilePath stands for the content of a scanned file that is no archive,
+// which has no path of its own.
+const FilePath = "/(file content)"
 
 // ConfigPath stands for the config blob of an image or artifact, which
 // belongs to no layer.
