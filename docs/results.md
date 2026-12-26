@@ -93,7 +93,7 @@ signature you can use in an ignore rule:
 | `meles.Unsupported.SelfExtracting` | A self-extracting shell archive made with makeself: clamd scanned it, but not the files in the archive after the script. | Check the installer. Ignore it with its `sha256` if you trust it. |
 | `meles.Unsupported.ZipMethod` | A zip archive with entries compressed by a method clamd does not decompress (zstd, xz, PPMd, ...). The reason lists them. | Check the archive. Ignore it with its `sha256` if you trust it. |
 | `meles.Limits.MaxSpoolSize` | An image to unpack (squashfs, EROFS, ext4, FAT, a partitioned disk) did not fit into the free spool space (`--max-spool-size`, `scan.spool.maxSize`), so it was not unpacked. Several large images scanned at once share the space. | Raise the spool size (and the volume), then rescan. |
-| `meles.Unsupported.TrailingData` | The layer has data after the end of its tar archive. No container sees it, but the image ships it, and normal image builders do not produce it. For a local file (`meles file`): data after the end of its tar archive or of the compressed stream around it. | Find out how the layer or file was built. The JSON report has its `sha256`. |
+| `meles.Unsupported.TrailingData` | The layer has data after the end of its tar archive. No container sees it, but the image ships it, and normal image builders do not produce it. For a local file (`meles file`): data after the end of its tar archive, or after the end of an lzma stream around it (other compressions fail the scan on such data). | Find out how the layer or file was built. The JSON report has its `sha256`. |
 
 Some files stay `Incomplete` at any limit: a very large binary may exceed
 `MaxScanSize` even at the maximum, and a test file that unpacks to itself

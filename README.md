@@ -381,8 +381,10 @@ is scanned member by member, so its size is no limit as long as each member
 is below `--max-file-size`; `--max-layer-size` and `--max-files` apply to
 its uncompressed content. Any other file is scanned as one file and
 unpacked if meles reads its format (filesystem and disk images, packages,
-initramfs). Data after the end of a compressed tar is reported as skipped.
-Directories and devices are not scanned: meles is no host scanner. The
+initramfs). Data after the end of a compressed tar fails the scan (exit
+code 2), or is reported as skipped where the decompressor stops at the end
+of its stream (lzma). Directories, devices and named pipes are not scanned:
+meles is no host scanner. The
 flags for clamd, the limits, the spool, the output, the exit codes and
 `--ignorefile` are those of `meles image`.
 

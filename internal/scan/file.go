@@ -67,26 +67,36 @@ func (s *Scanner) ScanFile(ctx context.Context, name, path string) (*Report, err
 }
 
 // openRegular opens the file at path if it is a regular file: meles is no
-// host scanner, it does not walk directories or read devices.
+// host scanner, it does not walk directories or read devices. The mode is
+// checked before the file is opened, as opening a named pipe waits for a
+// writer, and again on the open file, in case path was replaced meanwhile.
 func openRegular(path string) (*os.File, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
+	opened, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !os.SameFile(fi, opened) {
 		f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
+		return nil, fmt.Errorf("%s changed while it was opened", path)
 	}
 	return f, nil
 }
 
 // walkFile queues the files of f and returns its sha256, hex. Data after
-// the end of a compressed tar is reported as skipped.
+// the end of a compressed tar that the decompressor did not read is
+// reported as skipped; most decompressors read on and fail on it.
 func (s *Scanner) walkFile(ctx context.Context, f *os.File, res *layerResult, jobs chan<- scanJob) (string, error) {
 	compression, tar, err := sniffFile(f)
 	if err != nil {

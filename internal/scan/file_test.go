@@ -130,24 +130,35 @@ func TestScanFileNotRegular(t *testing.T) {
 	}
 }
 
-// Data after the end of a compressed tar is no member of the archive: it is
-// never dropped silently, the scan fails or reports it as skipped.
+// Data after the end of a compressed tar is no member of the archive and
+// never dropped silently: decompressors that read on after the end of their
+// stream fail the scan on it, lzma, which stops at its end marker, reports
+// it as skipped.
 func TestScanFileTrailingData(t *testing.T) {
 	archive := tarOf(t, "etc/hello", "hello\n")
 	junk := []byte(strings.Repeat("appended payload ", 100))
-	for name, c := range map[string][]byte{
-		"gzip": gzipOf(t, archive),
-		"zstd": zstdOf(t, archive),
-		"xz":   xzOf(t, archive),
-		"lz4":  lz4Of(t, archive, false),
-		"lzma": lzmaOf(t, archive),
+	for _, tt := range []struct {
+		name       string
+		compressed []byte
+		wantErr    string // "": the appended data is skipped
+	}{
+		{"gzip", gzipOf(t, archive), "gzip: invalid header"},
+		{"zstd", zstdOf(t, archive), "invalid input: magic number mismatch"},
+		{"xz", xzOf(t, archive), "xz: invalid header magic bytes"},
+		{"lz4", lz4Of(t, archive, false), "lz4: bad magic number"},
+		{"lzma", lzmaOf(t, archive), ""},
 	} {
-		t.Run(name, func(t *testing.T) {
-			p := writeFile(t, "in", append(c, junk...))
+		t.Run(tt.name, func(t *testing.T) {
+			p := writeFile(t, "in", append(tt.compressed, junk...))
 			rep, err := newFileScanner(t).ScanFile(context.Background(), "in", p)
-			if err != nil {
-				t.Logf("scan failed: %v", err)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), "read after the end of the archive: "+tt.wantErr) {
+					t.Errorf("err = %v, want %q", err, tt.wantErr)
+				}
 				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			sk := rep.Skipped()
 			if rep.Complete || len(sk) != 1 || sk[0].Signature != extract.SigTrailingData || sk[0].Path != extract.TrailingDataPath {

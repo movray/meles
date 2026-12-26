@@ -22,7 +22,7 @@ func newFileCmd() *cobra.Command {
 		Long: `file scans each regular file like a layer of an image: a tar archive,
 plain or compressed with gzip, zstd, xz, bzip2, lz4 or lzma, member by member,
 any other file as one file, unpacked if it is a filesystem or disk image,
-package or initramfs. Directories and devices are not scanned.
+package or initramfs. Directories, devices and named pipes are not scanned.
 
 A file is reported under its base name, its findings under the path of the
 member, such as /usr/bin/x or /netboot/rootfs.img!/etc/x, or /(file content)

@@ -52,8 +52,10 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   regular files are opened. The report has one platform `file` with one
   layer; its digest is the sha256 of the file, its name the base name of
   the path. The layer cache is not used. Data after the end of a
-  compressed tar (which the decompressor does not read) is reported as
-  skipped with `meles.Unsupported.TrailingData`.
+  compressed tar fails the scan where the decompressor reads on (gzip,
+  zstd, xz, bzip2, lz4 expect a further stream), and is reported as
+  skipped with `meles.Unsupported.TrailingData` where it stops at the end
+  of its stream (lzma).
 - **The config blob** of every image and artifact is scanned as one file,
   reported at the path `/(config)` with layer 0 (`config` in the table,
   SARIF, Harbor and the web UI). It belongs to no layer. For an image it
