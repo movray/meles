@@ -37,7 +37,16 @@ type scanFlags struct {
 	anyAddress   bool
 }
 
+// register registers the flags of commands that scan images.
 func (f *scanFlags) register(fs *pflag.FlagSet) {
+	f.registerEngine(fs)
+	fs.BoolVar(&f.insecure, "insecure-registry", false, "allow plain HTTP registries")
+	fs.StringSliceVar(&f.mirrors, "registry-mirror", nil, "pull a registry's images from a mirror first, e.g. docker.io=harbor.example.com/dockerhub (a Harbor proxy cache project); repeatable or comma-separated; the registry itself is the fallback")
+}
+
+// registerEngine registers the flags for clamd, the limits and the spool,
+// without those for registries.
+func (f *scanFlags) registerEngine(fs *pflag.FlagSet) {
 	f.maxFileSize = 768 << 20
 	f.maxLayerSize = 4 << 30
 	f.maxSpoolSize = 4 << 30
@@ -51,8 +60,6 @@ func (f *scanFlags) register(fs *pflag.FlagSet) {
 	fs.IntVar(&f.maxFiles, "max-files", 500000, "fail on layers with more entries than this")
 	fs.StringVar(&f.spoolDir, "spool-dir", "", "directory for temporary copies of images and packages that are unpacked: squashfs, EROFS, ext4, FAT, partitioned disks, initramfs, AppImage, deb, rpm, PHAR, static libraries (default: $TMPDIR)")
 	fs.Var(&f.maxSpoolSize, "max-spool-size", "disk space for those copies, shared by all scans of the process; an image that does not fit is reported as skipped (0 = unpack nothing, also no compressed files)")
-	fs.BoolVar(&f.insecure, "insecure-registry", false, "allow plain HTTP registries")
-	fs.StringSliceVar(&f.mirrors, "registry-mirror", nil, "pull a registry's images from a mirror first, e.g. docker.io=harbor.example.com/dockerhub (a Harbor proxy cache project); repeatable or comma-separated; the registry itself is the fallback")
 }
 
 // registerNetwork restricts the addresses the command connects to for

@@ -34,7 +34,9 @@ operator, the scan gate and ignore rules –
 
 - **[CLI and CI](#quick-start):** `meles image <ref>` fails a pipeline when it
   finds malware. Output as table, JSON or SARIF, with
-  [ignore rules](#ignore-rules) for false positives.
+  [ignore rules](#ignore-rules) for false positives. `meles file <path>`
+  scans [local files](#local-files) such as firmware or installers the same
+  way.
 - **[Web UI](#web-ui):** quick scans, cron schedules, run history and the
   reports of the whole cluster.
 - **[Operator](#operator):** scans the image of every pod and writes a
@@ -316,11 +318,12 @@ meles image --ignorefile meles-ignore.yaml nextcloud:33
 A rule matches when all of its set fields match; it needs at least one of
 `path`, `signature` and `sha256`. `path` and `signature` are globs (`*` and
 `?` within a path segment, `**` across segments), `image` is a repository
-glob or an image digest `sha256:…`, `sha256` names exactly one file content
+glob or an image digest `sha256:…` (for [local files](#local-files) a glob
+of the file name or its digest), `sha256` names exactly one file content
 (the JSON output has the hash of every finding and skipped file). Skipped
 files have signatures too: clamd's `Heuristics.Limits.Exceeded.*` and
-`Heuristics.Encrypted.*`, or `meles.Limits.MaxFileSize`, `meles.Limits.StreamMaxLength` and
-`meles.Unsupported.TarEntry`.
+`Heuristics.Encrypted.*`, or `meles.Limits.MaxFileSize`, `meles.Limits.StreamMaxLength`,
+`meles.Unsupported.TarEntry` and `meles.Unsupported.TrailingData`.
 
 `evidence` lists facts that somebody else can check, one per line (at most
 10 lines of 500 characters): what was looked at and where, pinned to a
@@ -362,6 +365,46 @@ report names the image as the archive does; for an archive without names
 (e.g. `crane pull --format=oci`), the name you give is used, so that ignore
 rules with `image:` match. Layer contents are checked against their digests
 while they are read, as for a registry.
+
+### Local files
+
+`meles file` scans regular files that are no image, such as downloaded
+firmware, OS installers or tools, each like a layer of an image:
+
+```sh
+meles file firmware.tgz
+meles file --ignorefile meles-ignore.yaml downloads/*.iso
+```
+
+A tar archive, plain or compressed with gzip, zstd, xz, bzip2, lz4 or lzma,
+is scanned member by member, so its size is no limit as long as each member
+is below `--max-file-size`; `--max-layer-size` and `--max-files` apply to
+its uncompressed content. Any other file is scanned as one file and
+unpacked if meles reads its format (filesystem and disk images, packages,
+initramfs). Data after the end of a compressed tar is reported as skipped.
+Directories and devices are not scanned: meles is no host scanner. The
+flags for clamd, the limits, the spool, the output, the exit codes and
+`--ignorefile` are those of `meles image`.
+
+A file is reported under its base name, so that the directory it was
+downloaded to does not matter, and its findings under the path of the
+member: `/usr/bin/x`, `/netboot/rootfs.img!/etc/x` for a file in an image in
+the archive, or `/(file content)` for a file that is no tar archive. In
+ignore rules, `image` is a glob of the file name or the sha256 digest of the
+file (as in the report), `path`, `signature` and `sha256` work as for
+images:
+
+```yaml
+rules:
+  - name: vendor-firmware-test-binary
+    image: "firmware-*.tgz"
+    path: /tools/selftest.bin
+    signature: Win.Tool.Example
+    reason: the vendor's self test tool, flagged as a hacking tool
+    evidence:
+      - vendor advisory 2026-04, checked against the published sha256
+    expires: "2027-06-30"
+```
 
 ### CI
 

@@ -568,3 +568,41 @@ func TestRealClamdAppImage(t *testing.T) {
 		t.Errorf("findings = %+v, skipped = %+v", f, rep.Skipped())
 	}
 }
+
+// TestRealClamdFile scans local files: a compressed tar member by member,
+// any other file as one file, which clamd decompresses itself if it reads
+// the format.
+func TestRealClamdFile(t *testing.T) {
+	c := realClamd(t)
+	eicar := testimage.EICAR()
+	archive := tarOf(t, "usr/bin/eicar.com", eicar, "etc/padding", strings.Repeat("meles ", 10000))
+	for _, tt := range []struct {
+		name    string
+		content []byte
+		want    string
+	}{
+		{"tar in gzip", gzipOf(t, archive), "/usr/bin/eicar.com"},
+		{"tar in zstd", zstdOf(t, archive), "/usr/bin/eicar.com"},
+		// Not EICAR as a plain file: local virus scanners block it on disk.
+		{"other file in gzip", gzipOf(t, []byte(eicar)), extract.FilePath},
+		{"clean tar in gzip", gzipOf(t, tarOf(t, "etc/hello", "hello\n")), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Scanner{Engine: c, Limits: extract.Limits{MaxFileSize: 16 << 20}, Concurrency: 2, Spool: spool.New(t.TempDir(), 64<<20)}
+			rep, err := s.ScanFile(context.Background(), "in", writeFile(t, "in", tt.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, f := range rep.Findings() {
+				if !strings.Contains(strings.ToUpper(f.Signature), "EICAR") {
+					t.Errorf("finding %+v", f)
+				}
+				got = append(got, f.Path)
+			}
+			if strings.Join(got, " ") != tt.want || !rep.Complete {
+				t.Errorf("findings = %v, complete = %v; want %q, complete", got, rep.Complete, tt.want)
+			}
+		})
+	}
+}
