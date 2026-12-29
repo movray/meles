@@ -335,33 +335,7 @@ func (s *Scanner) Scan(ctx context.Context, ref string, platforms source.Platfor
 		return nil
 	})
 
-	for range workers {
-		g.Go(func() error {
-			var sess engine.Session
-			defer func() {
-				if sess != nil {
-					sess.Close()
-				}
-			}()
-			for j := range jobs {
-				err := s.scanFile(gctx, &sess, j)
-				if j.done != nil {
-					j.done <- err
-					// An image that cannot be read while a worker streams
-					// a file of it: the producer reports the image as
-					// skipped, the scan goes on.
-					var ue *errUnpack
-					if errors.As(err, &ue) {
-						continue
-					}
-				}
-				if err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
+	s.startWorkers(gctx, g, workers, jobs)
 
 	if err := g.Wait(); err != nil {
 		return nil, err
@@ -380,6 +354,38 @@ func (s *Scanner) Scan(ctx context.Context, ref string, platforms source.Platfor
 	rep.Complete = len(rep.Skipped()) == 0
 	rep.FinishedAt = time.Now()
 	return rep, nil
+}
+
+// startWorkers starts workers engine sessions in g that scan the queued files
+// until jobs is closed.
+func (s *Scanner) startWorkers(ctx context.Context, g *errgroup.Group, workers int, jobs <-chan scanJob) {
+	for range workers {
+		g.Go(func() error {
+			var sess engine.Session
+			defer func() {
+				if sess != nil {
+					sess.Close()
+				}
+			}()
+			for j := range jobs {
+				err := s.scanFile(ctx, &sess, j)
+				if j.done != nil {
+					j.done <- err
+					// An image that cannot be read while a worker streams
+					// a file of it: the producer reports the image as
+					// skipped, the scan goes on.
+					var ue *errUnpack
+					if errors.As(err, &ue) {
+						continue
+					}
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 }
 
 // byteCounter counts the bytes written to it.
@@ -641,22 +647,7 @@ func (s *Scanner) walkLayer(ctx context.Context, l v1.Layer, diffID v1.Hash, tar
 	defer rc.Close()
 	h := sha256.New()
 	r := bufio.NewReaderSize(io.TeeReader(rc, h), extract.DetectPeek)
-	tar = tar || extract.StartsWithTar(r)
-	queue := s.queueFiles(ctx, res, jobs, nil)
-	var meta *extract.Layer
-	switch {
-	case tar:
-		meta, err = extract.WalkLarge(r, s.Limits, queue, s.unpackLarge(ctx, res, jobs))
-	case s.blobImage(r) != "":
-		// An image layer, such as an OS image, is unpacked whatever its
-		// size: its files are scanned one by one.
-		cr := &countReader{r: r}
-		if err = s.unpack(ctx, res, jobs, nil, extract.BlobPath, s.blobImage(r), cr); err == nil {
-			meta = extract.BlobLayer(cr.n)
-		}
-	default:
-		meta, err = extract.Blob(r, extract.BlobPath, s.Limits, queue)
-	}
+	meta, err := s.walkContent(ctx, r, tar, extract.BlobPath, res, jobs)
 	if err != nil {
 		return err
 	}
@@ -667,6 +658,28 @@ func (s *Scanner) walkLayer(ctx context.Context, l v1.Layer, diffID v1.Hash, tar
 	}
 	res.meta = meta
 	return nil
+}
+
+// walkContent queues the files of the uncompressed layer content in r: as a
+// tar archive if tar is set or the content starts with a tar header, else as
+// one file at blobPath.
+func (s *Scanner) walkContent(ctx context.Context, r *bufio.Reader, tar bool, blobPath string, res *layerResult, jobs chan<- scanJob) (*extract.Layer, error) {
+	tar = tar || extract.StartsWithTar(r)
+	queue := s.queueFiles(ctx, res, jobs, nil)
+	switch {
+	case tar:
+		return extract.WalkLarge(r, s.Limits, queue, s.unpackLarge(ctx, res, jobs))
+	case s.blobImage(r) != "":
+		// An image layer, such as an OS image, is unpacked whatever its
+		// size: its files are scanned one by one.
+		cr := &countReader{r: r}
+		if err := s.unpack(ctx, res, jobs, nil, blobPath, s.blobImage(r), cr); err != nil {
+			return nil, err
+		}
+		return extract.BlobLayer(cr.n), nil
+	default:
+		return extract.Blob(r, blobPath, s.Limits, queue)
+	}
 }
 
 // queueFiles returns a function that queues a file of res for the workers.

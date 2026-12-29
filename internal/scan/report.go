@@ -45,6 +45,9 @@ type Report struct {
 	// IgnoreRules is the number of ignore rules the report was checked
 	// against.
 	IgnoreRules int `json:"ignoreRules,omitempty"`
+	// File is set for a scanned file (Scanner.ScanFile): Ref is then the
+	// name it was scanned under, Input its path and Digest its sha256.
+	File bool `json:"file,omitempty"`
 }
 
 // PlatformReport is the result for one platform of an image.
@@ -132,7 +135,9 @@ func counts(m *ignore.Match) bool { return m == nil || m.Expired }
 func (r *Report) ApplyIgnore(rules *ignore.Rules, now time.Time) {
 	r.IgnoreRules = rules.Len()
 	img := ignore.Image{}
-	if ref, err := name.ParseReference(r.Ref); err == nil {
+	if r.File {
+		img.File = r.Ref
+	} else if ref, err := name.ParseReference(r.Ref); err == nil {
 		img.Repository = ref.Context().Name()
 	}
 	for _, p := range r.Platforms {

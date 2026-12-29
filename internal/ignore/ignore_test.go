@@ -24,12 +24,14 @@ func TestFind(t *testing.T) {
 		{Name: "tools-dir", Path: "/opt/tools/**", Image: "nextcloud", Reason: "vendored tools", Evidence: []string{"checked in the test"}, Expires: "2027-01-31"},
 		{Name: "pinned-image", Path: "/x", Image: digest, Reason: "one release", Evidence: []string{"checked in the test"}, Expires: "2027-01-31"},
 		{Name: "old", Path: "/old", Reason: "was fine", Evidence: []string{"checked in the test"}, Expires: "2026-10-01"},
+		{Name: "firmware", Path: "/fw/**", Image: "ontap-*.tgz", Reason: "vendor firmware", Evidence: []string{"checked in the test"}, Expires: "2027-01-31"},
 	}, "test", now)
 	if len(errs) > 0 {
 		t.Fatal(errs)
 	}
 	nextcloud := Image{Repository: "docker.io/library/nextcloud", Digests: []string{digest}}
 	acme := Image{Repository: "ghcr.io/acme/monitor"}
+	ontap := Image{File: "ontap-9.1.tgz", Digests: []string{digest}}
 	tests := []struct {
 		name string
 		img  Image
@@ -47,6 +49,12 @@ func TestFind(t *testing.T) {
 		{"digest matches", nextcloud, Entry{Path: "/x"}, "pinned-image", false},
 		{"digest does not match", acme, Entry{Path: "/x"}, "", false},
 		{"expired rule counts again", acme, Entry{Path: "/old"}, "old", true},
+		{"file name glob", ontap, Entry{Path: "/fw/a/b"}, "firmware", false},
+		{"other file name", Image{File: "asr9k.iso"}, Entry{Path: "/fw/a/b"}, "", false},
+		{"file name as written", Image{File: "nextcloud"}, Entry{Path: "/opt/tools/a"}, "tools-dir", false},
+		{"file name not expanded like a repository", Image{File: "docker.io/library/nextcloud"}, Entry{Path: "/opt/tools/a"}, "", false},
+		{"digest of a file", ontap, Entry{Path: "/x"}, "pinned-image", false},
+		{"rule without image, file", ontap, Entry{Path: php, Signature: "Heuristics.Limits.Exceeded.MaxRecursion"}, "php-quine", false},
 	}
 	for _, tt := range tests {
 		m := rules.Find(tt.img, tt.e, now)

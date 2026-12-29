@@ -46,6 +46,16 @@ image source ──▶ puller ──▶ layer extractor ──▶ layer cache �
   Index entries with the platform `unknown` (attestations) are still
   skipped when an index is scanned; they are scanned when their own
   manifest digest is.
+- **Local files** (`meles file`) are scanned like one layer without a
+  config: a tar archive, also in any compression that meles reads, member
+  by member, any other file as one file at `/(file content)`. Only
+  regular files are opened. The report has one platform `file` with one
+  layer; its digest is the sha256 of the file, its name the base name of
+  the path. The layer cache is not used. Data after the end of a
+  compressed tar fails the scan where the decompressor reads on (gzip,
+  zstd, xz, bzip2, lz4 expect a further stream), and is reported as
+  skipped with `meles.Unsupported.TrailingData` where it stops at the end
+  of its stream (lzma).
 - **The config blob** of every image and artifact is scanned as one file,
   reported at the path `/(config)` with layer 0 (`config` in the table,
   SARIF, Harbor and the web UI). It belongs to no layer. For an image it

@@ -44,7 +44,8 @@ type Rule struct {
 	Signature string `json:"signature,omitempty"`
 	// Image restricts the rule: a repository glob such as
 	// "docker.io/library/nextcloud" or "ghcr.io/acme/*", or an image digest
-	// "sha256:…". Empty: every image.
+	// "sha256:…". For a scanned file a glob of its name, such as
+	// "ontap-*.tgz", or the digest of the file. Empty: every image and file.
 	Image string `json:"image,omitempty"`
 	// SHA256 of the file content (hex): the rule names exactly this file.
 	SHA256 string `json:"sha256,omitempty"`
@@ -80,10 +81,13 @@ type Match struct {
 	Expired bool `json:"expired,omitempty"`
 }
 
-// Image is the image an entry belongs to.
+// Image is the image or file an entry belongs to.
 type Image struct {
 	// Repository, e.g. "docker.io/library/nextcloud".
 	Repository string
+	// File is the name of a scanned file, e.g. "ontap-9.1.tgz"; Repository
+	// is then empty.
+	File string
 	// Digest, e.g. "sha256:…" (the index or the manifest).
 	Digests []string
 }
@@ -104,7 +108,9 @@ type compiled struct {
 	Rule
 	source           string
 	path, sig, image *regexp.Regexp
-	expires          time.Time // end of the last day, UTC
+	// file matches Image against the name of a file, as written.
+	file    *regexp.Regexp
+	expires time.Time // end of the last day, UTC
 }
 
 // Load reads and validates an ignore file. Any invalid rule fails the load:
@@ -211,6 +217,7 @@ func compile(r Rule, now time.Time) (compiled, error) {
 	}
 	if r.Image != "" && r.Image != "*" && r.Image != "**" && !strings.HasPrefix(r.Image, "sha256:") {
 		c.image = glob(normalizeRepo(r.Image), true)
+		c.file = glob(r.Image, true)
 	}
 	return c, nil
 }
@@ -264,7 +271,9 @@ func (c *compiled) matches(img Image, e Entry) bool {
 		return false
 	case c.SHA256 != "" && !strings.EqualFold(c.SHA256, e.SHA256):
 		return false
-	case c.image != nil && !c.image.MatchString(normalizeRepo(img.Repository)):
+	case c.image != nil && img.File != "" && !c.file.MatchString(img.File):
+		return false
+	case c.image != nil && img.File == "" && !c.image.MatchString(normalizeRepo(img.Repository)):
 		return false
 	case strings.HasPrefix(c.Image, "sha256:"):
 		for _, d := range img.Digests {

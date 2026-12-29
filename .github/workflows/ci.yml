@@ -142,7 +142,7 @@ jobs:
           exit 1
       - run: go build -o /tmp/meles ./cmd/meles
       - run: /tmp/meles selftest --yara
-      - name: exit codes (infected images fail the pipeline, a clean one passes)
+      - name: exit codes (infected images and files fail the pipeline, clean ones pass)
         run: |
           go run ./hack/testregistry -listen 127.0.0.1:5055 > /tmp/registry.log &
           for i in $(seq 120); do grep -q yara-xmrig-config /tmp/registry.log && break; sleep 1; done
@@ -173,6 +173,20 @@ jobs:
             echo "--input $in: exit $got, want 1"
             [ "$got" = "1" ] && grep -q '"status": "deleted"' /tmp/input.json || fail=1
           done
+          # Local files (meles file): the flattened filesystems of a clean
+          # and an infected image as gzip tars, and a directory, which is
+          # no regular file and an error.
+          $crane export --insecure 127.0.0.1:5055/selftest/clean:latest - | gzip > /tmp/clean.tgz
+          $crane export --insecure 127.0.0.1:5055/selftest/eicar-present:latest - | gzip > /tmp/eicar.tgz
+          checkfile() {
+            got=0
+            /tmp/meles file --format json "$1" > /tmp/file.json || got=$?
+            echo "file $1: exit $got, want $2"
+            [ "$got" = "$2" ] || fail=1
+          }
+          checkfile /tmp/clean.tgz 0
+          checkfile /tmp/eicar.tgz 1
+          checkfile /tmp/whiteout-oci 2
           exit $fail
       - run: MELES_TEST_YARA=1 make test-integration CLAMD="$MELES_CLAMD"
       # A second clamd whose database the reload tests of clamd-proxy write.
